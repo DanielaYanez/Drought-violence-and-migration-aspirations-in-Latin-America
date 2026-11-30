@@ -1,5 +1,5 @@
 # Drought-violence-and-migration-aspirations-in-Latin-America
-R code use for data analysis for the article 'Drought and violence shape aspirations to migrate across Latin America'
+R code used for data analysis for the article 'Drought and violence shape aspirations to migrate across Latin America'
 
 This code uses two datasets: Latinobarómetro (https://www.latinobarometro.org/data) and SPEI (https://spei.csic.es/database.html). 
 The first must contain individual-level data, while the second must have values based on NUTS-2, both for the period 2002-2024.
