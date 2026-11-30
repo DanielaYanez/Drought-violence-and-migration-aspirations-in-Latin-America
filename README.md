@@ -7,7 +7,7 @@ The Latinobarómetro must exclude values from Spain, and missing values regardin
 
 For more details on the data used, please refer to the Methods, Data section of the article.
 
-The code contains: 
+This repository contains: 
 1. Fixed-effects regression.
 2. Structural Equation Modelling (Mediation Analysis).
 3. Heterogeneity analysis.
