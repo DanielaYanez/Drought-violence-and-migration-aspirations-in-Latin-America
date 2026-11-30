@@ -1,0 +1,729 @@
+**R packages required:**
+library(sf)
+library(writexl)
+library(readxl)
+library(dplyr)
+library(sf)
+library(fixest)
+library(haven)
+library(tidyr)
+library(sjlabelled)
+library(rlang)
+library(labelled)
+library(modelsummary)
+library(marginaleffects)
+library(car)
+library(plm)
+library(lmtest)
+
+# Dataset must contain Latinobarómetro individual-level data and SPEI values based on geolevel1 (2002-2024).
+Variables required:
+- year (from 2002 to 2024)
+- country_label (country identification)
+- sex (women = 1, men = 0)
+- age
+- town_size ()
+- income_sufficient ("Does the salary you receive and your total family income allow you to cover your needs in a satisfactory manner?")
+- perc_job_security ("How concerned would you say you are that you will be left without work or unemployed during the next 12 months?")
+- mig_intent ("Have you and your family ever considered going to live abroad?": yes = 1, no = 0)
+- educ_level ("Respondent's level of education")
+- comp_vic_crime ("Have you or your family been a victim of a crime?": Yes, the interviewee or a famliy member has been a victim of a crime = 1, No, neither the interviewee or a famliy member has been a victim of a crime = 0)
+- geolevel1 (firs administrative unit below national level, usually province or region)
+- drought measures (spei12, spei24, spei36)
+- number of months with SPEI-12/SPEI-24/SPEI36 equal or below -1.5 to measure 'months of severe drought in the last 12 months'
+
+# Recoding variables
+dataset_edited <- dataset %>%
+  mutate(
+    # Recode SPEI values
+    drought_spei12 = spei12 *-1, # drought intensity measure
+    drought_spei24 = spei24 *-1,
+    drought_spei36 = spei36 *-1,
+    
+    # Recode income sufficiency
+    income_2 = case_when(
+      income_sufficient %in% c(1, 2) ~ 0,  # Income is sufficient
+      income_sufficient %in% c(3, 4) ~ 1,  # Income is not sufficient
+      TRUE ~ NA_real_                  # others (e.g. “don’t know”, “not applicable”) → NA
+    ),
+    
+    # Recode job concern
+    job_concern = case_when(
+      perc_job_security %in% 1:3 ~ 1,  # Yes, there is a concern
+      perc_job_security %in% 4:5 ~ 0,  # No, there is no concern or not currently employed
+      TRUE ~ NA_real_                  # others (e.g. “don’t know”, “not applicable”) → NA
+    ),
+    
+    # educ_level: convert, recode all negative labels to NA, set reference
+    educ_level = as_factor(educ_level),
+    educ_level = case_when(
+      educ_level %in% c("Other", "Not asked", "Not applicable",
+                        "No answer", "Don't know") ~ NA_character_,
+      TRUE ~ as.character(educ_level)
+    ),
+    educ_level = factor(educ_level,
+                        levels = c("No Studies", "Primary", "Lower Secondary",
+                                   "Upper Secondary", "Tertiary")),
+    
+    # town_size: recode -4 to NA, set reference
+    town_size = as_factor(town_size),
+    town_size = na_if(town_size, "-4"),
+    town_size = droplevels(town_size),
+    town_size = relevel(town_size, ref = "1")
+  )
+
+dataset_edited <- dataset_edited %>%
+  mutate(
+    mig_intent = factor(mig_intent, levels = c(0, 1), ordered = TRUE)
+  )
+
+dataset_edited <- dataset_edited %>%
+  filter(!is.na(mig_intent)) %>%
+  mutate(
+    town_size = as.factor(town_size),
+    geolevel1 = as.factor(geolevel1),
+    year = as.factor(year),
+    mig_intent = as.numeric(as.character(mig_intent))
+  )%>%
+  rename(vic_crime_2 = comp_vic_crime)
+
+# drop NAs to have equal number of observations in the models
+vars_selected <- c("mig_intent", "drought_spei12", "vic_crime_2", "sex", "age",
+                   "educ_level", "town_size", "geolevel1", "year")
+
+dataset_edited <- dataset_edited %>%
+  tidyr::drop_na(dplyr::all_of(vars_selected))
+
+# Income and Job Concern are binary [1= income insufficiency, job concern // 0 = sufficient income, no job concern]
+dataset_edited <- dataset_edited %>%
+  mutate(
+    index1 = income_2 + job_concern  # gives 0, 1, or 2 [1 would be the most negative situation, while 0 the most positive]
+  )
+
+# Subsamples
+women <- dataset_edited %>%
+  filter(sex == 1)
+men <- dataset_edited %>%
+  filter(sex == 0)
+
+#------------------------ Fixed-Effects Regression models -------------------
+run_all_models <- function(data) {
+  
+  m1 <- feglm(
+    mig_intent ~ drought_spei12 | geolevel1 + year,
+    data = data,
+    family = binomial("logit"),
+    cluster = c("geolevel1"),
+    se = "cluster"
+  )
+  
+  m2 <- feglm(
+    mig_intent ~ vic_crime_2  | geolevel1 + year,
+    data = data,
+    family = binomial("logit"),
+    cluster = c("geolevel1"),
+    se = "cluster"
+  )
+  
+  m3 <- feglm(
+    mig_intent ~ drought_spei12 + as.factor(sex) + age + educ_level + town_size | geolevel1 + year,
+    data = data,
+    family = binomial("logit"),
+    cluster = c("geolevel1"),
+    se = "cluster"
+  )
+  
+  m4 <- feglm(
+    mig_intent ~ vic_crime_2 + as.factor(sex) + age + educ_level + town_size | geolevel1 + year,
+    data = data,
+    family = binomial("logit"),
+    cluster = c("geolevel1"),
+    se = "cluster"
+  )
+  
+  m5 <- feglm(
+    mig_intent ~ drought_spei12 + vic_crime_2 + as.factor(sex) + age + educ_level + town_size
+    | geolevel1 + year,
+    data = data,
+    family = binomial("logit"),
+    cluster = c("geolevel1"),
+    se = "cluster"
+  )
+  
+  return(list(m1 = m1, m2 = m2, m3 = m3, m4 = m4, m5 = m5))
+}
+
+models_main  <- run_all_models(dataset_edited)
+models_main # Table 1. Drought and violence experience shape migration aspirations in Latin America.
+# Supplementary Table S2. Results for Model 5, run "m5" changing the "data" within feglm() function (Total = dataset_edited, Women = women, Men = men) 
+# Supplementary Table S10 & S11: replace the drought intensity variable based on SPEI-12 by SPEI-24 (Table S10) or SPEI-36 (Table S11)
+
+#------------------------ AME & CI95 for Model 5 --------------------
+# Main model
+models_main <- run_all_models(dataset_edited)
+sapply(models_main, nobs)   # all should be 345,314
+m5 <- models_main$m5
+
+# Standardise model 
+standardize <- function(x) (x - mean(x, na.rm = TRUE)) / sd(x, na.rm = TRUE)
+run_all_models_standardized <- function(data) {
+  data_std <- data |>
+    dplyr::mutate(
+      drought_spei12_std = standardize(drought_spei12),
+      vic_crime_2_std    = standardize(vic_crime_2),
+      age_std            = standardize(age),
+      educ_level_std     = standardize(as.numeric(educ_level)),
+      town_size_std      = standardize(as.numeric(town_size))
+    )
+  
+  m1s <- feglm(mig_intent ~ drought_spei12_std | geolevel1 + year,
+               data = data_std, family = binomial("logit"), cluster = "geolevel1", se = "cluster")
+  m2s <- feglm(mig_intent ~ vic_crime_2_std | geolevel1 + year,
+               data = data_std, family = binomial("logit"), cluster = "geolevel1", se = "cluster")
+  m3s <- feglm(mig_intent ~ drought_spei12_std + as.factor(sex) + age_std + educ_level_std + town_size_std
+               | geolevel1 + year, data = data_std, family = binomial("logit"), cluster = "geolevel1", se = "cluster")
+  m4s <- feglm(mig_intent ~ vic_crime_2_std + as.factor(sex) + age_std + educ_level_std + town_size_std
+               | geolevel1 + year, data = data_std, family = binomial("logit"), cluster = "geolevel1", se = "cluster")
+  m5s <- feglm(mig_intent ~ drought_spei12_std + vic_crime_2_std + as.factor(sex) + age_std +
+                 educ_level_std + town_size_std | geolevel1 + year,
+               data = data_std, family = binomial("logit"), cluster = "geolevel1", se = "cluster")
+  list(m1s = m1s, m2s = m2s, m3s = m3s, m4s = m4s, m5s = m5s)
+}
+
+models_std <- run_all_models_standardized(dataset_edited) # Supplementary Table S7
+sapply(models_std, nobs)   # all should be 345,314
+m5s <- models_std$m5s
+
+# AME + CI helper (rescaled clustered logit CI)
+# type: "continuous" (avg_slopes), "binary01" (0->1 contrast),
+# "factor_level" (one dummy level vs its reference)
+ame_ci_row <- function(model, term_name, var, type, ref = NULL, level = NULL, label) {
+  b  <- coef(model)[[term_name]]
+  ci <- confint(model)[term_name, ]
+  
+  ame <- switch(type,
+                continuous   = avg_slopes(model, variables = var, vcov = FALSE),
+                binary01     = avg_comparisons(model, variables = setNames(list(c(0, 1)), var), vcov = FALSE),
+                factor_level = avg_comparisons(model, variables = setNames(list(c(ref, level)), var), vcov = FALSE)
+  )
+  
+  k <- ame$estimate / b
+  data.frame(
+    Variable = label,
+    AME      = round(ame$estimate * 100, 2),
+    lower    = round(ci[[1]] * k * 100, 2),
+    upper    = round(ci[[2]] * k * 100, 2)
+  )
+}
+
+fac_rows <- function(model, data, var, label_prefix, labels = NULL) {
+  lv  <- levels(data[[var]])
+  ref <- lv[1]
+  do.call(rbind, lapply(lv[-1], function(l) {
+    ame_ci_row(model,
+               term_name = paste0(var, l),
+               var = var, type = "factor_level",
+               ref = ref, level = l,
+               label = paste0(label_prefix, ": ", if (is.null(labels)) l else labels[[l]]))
+  }))
+}
+
+# Full AME table — RAW units (Model 5)
+ame_full_raw <- rbind(
+  ame_ci_row(m5, "drought_spei12",  "drought_spei12", "continuous", label = "Drought Intensity (SPEI-12)"),
+  ame_ci_row(m5, "vic_crime_2",     "vic_crime_2",    "binary01",   label = "Crime Exposure"),
+  ame_ci_row(m5, "as.factor(sex)1", "sex",            "binary01",   label = "Female"),
+  ame_ci_row(m5, "age",             "age",            "continuous", label = "Age"),
+  fac_rows(m5, dataset_edited, "educ_level", "Education"),
+  fac_rows(m5, dataset_edited, "town_size",  "Town Size")
+)
+
+ame_full_raw # Supplementary Table S4
+
+# Full AME table — STANDARDISED (Model 5)
+ame_full_std <- rbind(
+  ame_ci_row(m5s, "drought_spei12_std", "drought_spei12_std", "continuous", label = "Drought Intensity (SPEI-12, std.)"),
+  ame_ci_row(m5s, "vic_crime_2_std",    "vic_crime_2_std",    "continuous", label = "Crime Exposure (std.)"),
+  ame_ci_row(m5s, "as.factor(sex)1",    "sex",                "binary01",   label = "Female"),
+  ame_ci_row(m5s, "age_std",            "age_std",            "continuous", label = "Age (std.)"),
+  ame_ci_row(m5s, "educ_level_std",     "educ_level_std",     "continuous", label = "Education Level (std.)"),
+  ame_ci_row(m5s, "town_size_std",      "town_size_std",      "continuous", label = "Town Size (std.)")
+)
+ame_full_std
+
+# ratio for the "X times larger" sentence
+est <- setNames(ame_full_std$AME, ame_full_std$Variable)
+round(est["Crime Exposure (std.)"] / est["Drought Intensity (SPEI-12, std.)"], 1)
+
+#------------------------ Fixed-effect regression results to control for different sex mechanisms --------
+crime_exposure <- feglm(
+  vic_crime_2 ~ drought_spei12 + as.factor(sex) + drought_spei12:as.factor(sex) + age + educ_level + town_size
+  | geolevel1 + year,
+  data = dataset_edited,
+  family = binomial("logit"),
+  cluster = c("geolevel1"),
+  se = "cluster"
+)
+summary(crime_exposure) # Supplementary Table S3
+
+mig_aspirations <- feglm(
+  mig_intent ~ drought_spei12 + vic_crime_2 + as.factor(sex) + vic_crime_2:as.factor(sex) + age + educ_level + town_size
+  | geolevel1 + year,
+  data = dataset_edited,
+  family = binomial("logit"),
+  cluster = c("geolevel1"),
+  se = "cluster"
+)
+summary(mig_aspirations) # Supplementary Table S3
+
+# AME for the mig_aspirations and crime_exposure models
+ame_ci_row <- function(model, term_name, var, type, ref = NULL, level = NULL, label) {
+  b  <- coef(model)[[term_name]]
+  ci <- confint(model)[term_name, ]
+  
+  ame <- switch(type,
+                continuous   = avg_slopes(model, variables = var, vcov = FALSE),
+                binary01     = avg_comparisons(model, variables = setNames(list(c(0, 1)), var), vcov = FALSE),
+                factor_level = avg_comparisons(model, variables = setNames(list(c(ref, level)), var), vcov = FALSE)
+  )
+  
+  k <- ame$estimate / b
+  data.frame(
+    Variable = label,
+    AME      = round(ame$estimate * 100, 2),
+    lower    = round(ci[[1]] * k * 100, 2),
+    upper    = round(ci[[2]] * k * 100, 2)
+  )
+}
+
+fac_rows <- function(model, data, var, label_prefix, labels = NULL) {
+  lv  <- levels(data[[var]])
+  ref <- lv[1]
+  do.call(rbind, lapply(lv[-1], function(l) {
+    term <- paste0(var, l)
+    if (!term %in% names(coef(model))) stop("Coefficient not found: ", term)
+    ame_ci_row(model, term_name = term, var = var, type = "factor_level",
+               ref = ref, level = l,
+               label = paste0(label_prefix, ": ", if (is.null(labels)) l else labels[[l]]))
+  }))
+}
+
+# ---- Model: mig_aspirations (non-interacted terms only)
+ame_mig_main <- rbind(
+  ame_ci_row(mig_aspirations, "drought_spei12", "drought_spei12", "continuous", label = "Drought Intensity"),
+  ame_ci_row(mig_aspirations, "age",            "age",            "continuous", label = "Age"),
+  fac_rows(mig_aspirations, dataset_edited, "educ_level", "Education"),
+  fac_rows(mig_aspirations, dataset_edited, "town_size",  "Town Size")
+)
+
+# ---- Model: crime_exposure (non-interacted terms only)
+ame_crime_main <- rbind(
+  ame_ci_row(crime_exposure, "drought_spei12", "drought_spei12", "continuous", label = "Drought Intensity"),
+  ame_ci_row(crime_exposure, "age", "age", "continuous", label = "Age"),
+  fac_rows(crime_exposure, dataset_edited, "educ_level", "Education"),
+  fac_rows(crime_exposure, dataset_edited, "town_size",  "Town Size")
+)
+
+# effect of crime exposure, separately for men and women (point estimates only)
+ame_crime_by_sex <- avg_comparisons(
+  mig_aspirations,
+  variables = list(vic_crime_2 = c(0, 1)),
+  by = "sex",
+  vcov = FALSE
+)
+ame_crime_by_sex   # gives AME for sex=0 (men) and sex=1 (women), each in probability units
+
+# AME(women) - AME(men)
+gap_crime <- diff(ame_crime_by_sex$estimate) * 100   # check sign/order in the output
+gap_crime
+
+# effect of drought, separately for men and women
+ame_drought_by_sex <- avg_comparisons(
+  crime_exposure,
+  variables = "drought_spei12",
+  by = "sex",
+  vcov = FALSE
+)
+ame_drought_by_sex
+
+#AME for crime exposure, by sex
+crime_women <- feglm(
+  vic_crime_2 ~ drought_spei12 + age + educ_level + town_size | geolevel1 + year,
+  data = women, family = binomial("logit"), cluster = "geolevel1", se = "cluster"
+)
+
+crime_men <- feglm(
+  vic_crime_2 ~ drought_spei12 + age + educ_level + town_size | geolevel1 + year,
+  data = men, family = binomial("logit"), cluster = "geolevel1", se = "cluster"
+)
+
+build_ame_table <- function(model, label_suffix) {
+  rbind(
+    ame_ci_row(model, "drought_spei12", "drought_spei12", "continuous", label = "Drought Intensity"),
+    ame_ci_row(model, "age",            "age",            "continuous", label = "Age"),
+    fac_rows(model, dataset_edited, "educ_level", "Education"),
+    fac_rows(model, dataset_edited, "town_size",  "Town Size")
+  ) |> dplyr::mutate(Group = label_suffix, .before = 1)
+}
+
+ame_crime_women <- build_ame_table(crime_women, "Women")
+ame_crime_men   <- build_ame_table(crime_men, "Men")
+
+ame_crime_bysex <- rbind(ame_crime_women, ame_crime_men)
+ame_crime_bysex # Supplementary Table S5
+
+# Bootstrap CI for the women-vs-men gap, town size specifically (to see if there is an actual difference)
+set.seed(123)
+n_boot <- 200
+
+lv   <- levels(dataset_edited$town_size)
+print(lv)                      
+ref  <- lv[1]
+lev4 <- lv[4]    # "Town Size: +100,000"
+lev5 <- lv[5]    # Town Size: Capital"
+
+boot_gap_town4 <- numeric(n_boot)
+boot_gap_town5 <- numeric(n_boot)
+
+for (i in 1:n_boot) {
+  idx_w <- sample(seq_len(nrow(women)), nrow(women), replace = TRUE)
+  idx_m <- sample(seq_len(nrow(men)),   nrow(men),   replace = TRUE)
+  
+  m_w <- tryCatch(
+    feglm(vic_crime_2 ~ drought_spei12 + age + educ_level + town_size | geolevel1 + year,
+          data = women[idx_w, ], family = binomial("logit")),
+    error = function(e) NULL
+  )
+  m_m <- tryCatch(
+    feglm(vic_crime_2 ~ drought_spei12 + age + educ_level + town_size | geolevel1 + year,
+          data = men[idx_m, ], family = binomial("logit")),
+    error = function(e) NULL
+  )
+  
+  if (is.null(m_w) || is.null(m_m)) {
+    boot_gap_town4[i] <- NA; boot_gap_town5[i] <- NA; next
+  }
+  
+  ame4_w <- tryCatch(avg_comparisons(m_w, variables = list(town_size = c(ref, lev4)), vcov = FALSE)$estimate, error = function(e) NA)
+  ame4_m <- tryCatch(avg_comparisons(m_m, variables = list(town_size = c(ref, lev4)), vcov = FALSE)$estimate, error = function(e) NA)
+  ame5_w <- tryCatch(avg_comparisons(m_w, variables = list(town_size = c(ref, lev5)), vcov = FALSE)$estimate, error = function(e) NA)
+  ame5_m <- tryCatch(avg_comparisons(m_m, variables = list(town_size = c(ref, lev5)), vcov = FALSE)$estimate, error = function(e) NA)
+  
+  boot_gap_town4[i] <- (ame4_w - ame4_m) * 100
+  boot_gap_town5[i] <- (ame5_w - ame5_m) * 100
+  
+  if (i %% 25 == 0) message(i, " of ", n_boot)
+}
+
+gap_town4 <- ame_crime_women$AME[ame_crime_women$Variable == paste0("Town Size: ", lev4)] -
+  ame_crime_men$AME[ame_crime_men$Variable     == paste0("Town Size: ", lev4)]
+
+gap_town5 <- ame_crime_women$AME[ame_crime_women$Variable == paste0("Town Size: ", lev5)] -
+  ame_crime_men$AME[ame_crime_men$Variable     == paste0("Town Size: ", lev5)]
+
+round(c(gap_town4, quantile(boot_gap_town4, c(0.025, 0.975), na.rm = TRUE)), 1)
+round(c(gap_town5, quantile(boot_gap_town5, c(0.025, 0.975), na.rm = TRUE)), 1)
+
+gap_table <- data.frame(
+  Variable = c("Town Size: +100,000", "Town Size: Capital"),
+  Gap_Women_minus_Men = c(gap_town4, gap_town5),
+  CI95_lower = c(
+    quantile(boot_gap_town4, 0.025, na.rm = TRUE),
+    quantile(boot_gap_town5, 0.025, na.rm = TRUE)
+  ),
+  CI95_upper = c(
+    quantile(boot_gap_town4, 0.975, na.rm = TRUE),
+    quantile(boot_gap_town5, 0.975, na.rm = TRUE)
+  )
+) |> dplyr::mutate(dplyr::across(where(is.numeric), \(x) round(x, 1)))
+
+gap_table # Supplementary Table S6 
+
+#------------------------ Regression Diagnostics and Model Specification Tests -------------------
+run_panel_diagnostics <- function(data) {
+  # =========================
+  # 1. FE logit (main model)
+  # =========================
+  
+  m5_fe <- feglm(
+    mig_intent ~ drought_spei12 + vic_crime_2 + as.factor(sex) + age + educ_level + town_size
+     | geolevel1 + year,
+    data = data,
+    family = binomial("logit"),
+    cluster = "geolevel1"
+  )
+  
+  # =========================
+  # 2. VIF (from pooled logit)
+  # =========================
+  
+  m5_pool <- glm(
+    mig_intent ~ drought_spei12 + vic_crime_2 + as.factor(sex) + age + educ_level + town_size,
+    data = data,
+    family = binomial
+  )
+  
+  vif_vals <- car::vif(m5_pool)
+  
+  # =========================
+  # 3. Hausman test (LINEAR approximation)
+  # =========================
+  
+  pdata <- pdata.frame(data, index = c("geolevel1", "year"))
+  
+  # FE linear probability model
+  m5_fe_lpm <- plm(
+    mig_intent ~ drought_spei12 + vic_crime_2 + as.factor(sex) + age + educ_level + town_size,
+    data = pdata,
+    model = "within"
+  )
+  
+  # RE linear probability model
+  m5_re_lpm <- plm(
+    mig_intent ~ drought_spei12 + vic_crime_2 + as.factor(sex) + age + educ_level + town_size  ,
+    data = pdata,
+    model = "random"
+  )
+  
+  hausman_test <- phtest(m5_fe_lpm, m5_re_lpm)
+  
+  # =========================
+  # 4. Wooldridge test
+  # =========================
+  
+  wooldridge_test <- pwartest(m5_fe_lpm)
+  
+  # =========================
+  # Return everything
+  # =========================
+  
+  return(list(
+    model_fe = m5_fe,
+    vif = vif_vals,
+    hausman = hausman_test,
+    wooldridge = wooldridge_test
+  ))
+}
+
+diagnostics <- run_panel_diagnostics(dataset_edited)
+
+diagnostics$vif  # Supplementary Table S9
+diagnostics$hausman # Supplementary Table S8
+diagnostics$wooldridge # Supplementary Table S8
+
+library(modelsummary)
+library(tibble)
+library(dplyr)
+
+# Extract values
+max_vif <- max(diagnostics$vif)
+
+haus <- diagnostics$hausman
+wool <- diagnostics$wooldridge
+
+# Build table
+appendix_table <- tibble(
+  Test = c("Maximum VIF",
+           "Hausman test (FE vs RE)",
+           "Wooldridge test for serial correlation",
+           "Fixed effects included",
+           "Standard errors clustered"),
+  
+  Statistic = c(
+    round(max_vif, 3),
+    round(as.numeric(haus$statistic), 2),
+    round(as.numeric(wool$statistic), 2),
+    "Yes",
+    "Yes (geolevel1)"
+  ),
+  
+  DF = c(
+    "",
+    paste0(haus$parameter),
+    paste0(wool$parameter[1], ", ", wool$parameter[2]),
+    "",
+    ""
+  ),
+  
+  `p-value` = c(
+    "",
+    ifelse(haus$p.value < 0.001, "< 0.001", round(haus$p.value, 3)),
+    ifelse(wool$p.value < 0.001, "< 0.001", round(wool$p.value, 3)),
+    "",
+    ""
+  ),
+  
+  Conclusion = c(
+    "No multicollinearity",
+    "Fixed effects preferred",
+    "Serial correlation present",
+    "",
+    ""
+  )
+)
+
+appendix_table # Supplementary Table S8
+
+#------------------------ AME Drought → Economic precarity & Crime exposure → Migration aspirations ------------
+standardize <- function(x) (x - mean(x, na.rm = TRUE)) / sd(x, na.rm = TRUE)
+# ---- Build standardized versions of each dataset 
+women_std <- women %>%
+  mutate(
+    drought_spei12_std = standardize(drought_spei12),
+    age_std             = standardize(age),
+    educ_level_std      = standardize(as.numeric(educ_level)),
+    town_size_std       = standardize(as.numeric(town_size))
+  )
+
+men_std <- men %>%
+  mutate(
+    drought_spei12_std = standardize(drought_spei12),
+    age_std             = standardize(age),
+    educ_level_std      = standardize(as.numeric(educ_level)),
+    town_size_std       = standardize(as.numeric(town_size))
+  )
+
+full_std <- latino_drought_edited %>%
+  mutate(
+    drought_spei12_std = standardize(drought_spei12),
+    age_std             = standardize(age),
+    educ_level_std      = standardize(as.numeric(educ_level)),
+    town_size_std       = standardize(as.numeric(town_size))
+  )
+
+ame_full_std <- rbind(
+  ame_ci_row(m5s, "drought_spei12_std", "drought_spei12_std", "continuous", label = "Drought Intensity (SPEI-12, std.)"),
+  ame_ci_row(m5s, "vic_crime_2_std",    "vic_crime_2_std",    "continuous", label = "Crime Exposure (std.)"),
+  ame_ci_row(m5s, "as.factor(sex)1",    "sex",                "binary01",   label = "Female"),
+  ame_ci_row(m5s, "age_std",            "age_std",            "continuous", label = "Age (std.)"),
+  ame_ci_row(m5s, "educ_level_std",     "educ_level_std",     "continuous", label = "Education Level (std.)"),
+  ame_ci_row(m5s, "town_size_std",      "town_size_std",      "continuous", label = "Town Size (std.)")
+)
+ame_full_std
+
+# ---- Drought -> Crime exposure (standardized), by sex
+crime_women_std <- feglm(
+  vic_crime_2 ~ drought_spei12_std + age_std + educ_level_std + town_size_std | geolevel1 + year,
+  data = women_std, family = binomial("logit"), cluster = "geolevel1", se = "cluster"
+)
+crime_men_std <- feglm(
+  vic_crime_2 ~ drought_spei12_std + age_std + educ_level_std + town_size_std | geolevel1 + year,
+  data = men_std, family = binomial("logit"), cluster = "geolevel1", se = "cluster"
+)
+
+library(marginaleffects)
+ame_ci_row <- function(model, term_name, var, type, ref = NULL, level = NULL, label) {
+  b  <- coef(model)[[term_name]]            # logit coefficient (log-odds)
+  ci <- confint(model)[term_name, ]         # clustered CI on the log-odds scale
+  
+  ame <- switch(type,
+                continuous   = avg_slopes(model, variables = var, vcov = FALSE),
+                binary01     = avg_comparisons(model, variables = setNames(list(c(0, 1)), var), vcov = FALSE),
+                factor_level = avg_comparisons(model, variables = setNames(list(c(ref, level)), var), vcov = FALSE)
+  )
+  
+  k <- ame$estimate / b                     # rescaling constant (AME / coefficient)
+  data.frame(
+    Variable = label,
+    AME      = round(ame$estimate * 100, 2),        # percentage points
+    lower    = round(ci[[1]] * k * 100, 2),
+    upper    = round(ci[[2]] * k * 100, 2)
+  )
+}
+
+ame_crime_women_std <- ame_ci_row(crime_women_std, "drought_spei12_std", "drought_spei12_std", "continuous", label = "Drought Intensity (std.)")
+ame_crime_men_std   <- ame_ci_row(crime_men_std,   "drought_spei12_std", "drought_spei12_std", "continuous", label = "Drought Intensity (std.)")
+
+# ---- Drought -> Economic precarity (standardized), Total/Women/Men
+full_std <- full_std %>% mutate(econ_precarity_any = as.integer(index1 > 0))
+women_std <- women_std %>% mutate(econ_precarity_any = as.integer(index1 > 0))
+men_std   <- men_std   %>% mutate(econ_precarity_any = as.integer(index1 > 0))
+
+econ_total_std <- feglm(
+  econ_precarity_any ~ drought_spei12_std + as.factor(sex) + age_std + educ_level_std + town_size_std | geolevel1 + year,
+  data = full_std, family = binomial("logit"), cluster = "geolevel1", se = "cluster"
+)
+econ_women_std <- feglm(
+  econ_precarity_any ~ drought_spei12_std + age_std + educ_level_std + town_size_std | geolevel1 + year,
+  data = women_std, family = binomial("logit"), cluster = "geolevel1", se = "cluster"
+)
+econ_men_std <- feglm(
+  econ_precarity_any ~ drought_spei12_std + age_std + educ_level_std + town_size_std | geolevel1 + year,
+  data = men_std, family = binomial("logit"), cluster = "geolevel1", se = "cluster"
+)
+
+ame_econ_total_std <- ame_ci_row(econ_total_std, "drought_spei12_std", "drought_spei12_std", "continuous", label = "Drought Intensity (std.)")
+ame_econ_women_std <- ame_ci_row(econ_women_std, "drought_spei12_std", "drought_spei12_std", "continuous", label = "Drought Intensity (std.)")
+ame_econ_men_std   <- ame_ci_row(econ_men_std,   "drought_spei12_std", "drought_spei12_std", "continuous", label = "Drought Intensity (std.)")
+
+# ---- Crime exposure -> Migration aspirations (standardized), by sex
+women_std <- women_std %>% mutate(vic_crime_2_std = standardize(vic_crime_2))
+men_std   <- men_std   %>% mutate(vic_crime_2_std = standardize(vic_crime_2))
+
+mig_women_std <- feglm(
+  mig_intent ~ drought_spei12_std + vic_crime_2_std + age_std + educ_level_std + town_size_std | geolevel1 + year,
+  data = women_std, family = binomial("logit"), cluster = "geolevel1", se = "cluster"
+)
+mig_men_std <- feglm(
+  mig_intent ~ drought_spei12_std + vic_crime_2_std + age_std + educ_level_std + town_size_std | geolevel1 + year,
+  data = men_std, family = binomial("logit"), cluster = "geolevel1", se = "cluster"
+)
+
+ame_mig_crime_women_std <- ame_ci_row(mig_women_std, "vic_crime_2_std", "vic_crime_2_std", "continuous", label = "Crime Exposure (std.)")
+ame_mig_crime_men_std   <- ame_ci_row(mig_men_std,   "vic_crime_2_std", "vic_crime_2_std", "continuous", label = "Crime Exposure (std.)")
+
+# ---- Economic precarity -> Migration aspirations (standardized), Total/Women/Men
+full_std <- full_std %>% mutate(econ_precarity_any_std = standardize(econ_precarity_any))
+women_std <- women_std %>% mutate(econ_precarity_any_std = standardize(econ_precarity_any))
+men_std   <- men_std   %>% mutate(econ_precarity_any_std = standardize(econ_precarity_any))
+
+mig_econ_total_std <- feglm(
+  mig_intent ~ drought_spei12_std + econ_precarity_any_std + as.factor(sex) + age_std + educ_level_std + town_size_std
+  | geolevel1 + year,
+  data = full_std, family = binomial("logit"), cluster = "geolevel1", se = "cluster"
+)
+
+mig_econ_women_std <- feglm(
+  mig_intent ~ drought_spei12_std + econ_precarity_any_std + age_std + educ_level_std + town_size_std | geolevel1 + year,
+  data = women_std, family = binomial("logit"), cluster = "geolevel1", se = "cluster"
+)
+
+mig_econ_men_std <- feglm(
+  mig_intent ~ drought_spei12_std + econ_precarity_any_std + age_std + educ_level_std + town_size_std | geolevel1 + year,
+  data = men_std, family = binomial("logit"), cluster = "geolevel1", se = "cluster"
+)
+
+ame_mig_econ_total_std <- ame_ci_row(mig_econ_total_std, "econ_precarity_any_std", "econ_precarity_any_std", "continuous", label = "Economic Precarity (std.)")
+ame_mig_econ_women_std <- ame_ci_row(mig_econ_women_std, "econ_precarity_any_std", "econ_precarity_any_std", "continuous", label = "Economic Precarity (std.)")
+ame_mig_econ_men_std   <- ame_ci_row(mig_econ_men_std,   "econ_precarity_any_std", "econ_precarity_any_std", "continuous", label = "Economic Precarity (std.)")
+
+# ---- Summary table (standardized)
+summary_table_std <- data.frame(
+  Pathway = rep(c("Drought → Crime Exposure", "Drought → Economic Precarity",
+                  "Crime Exposure → Migration Aspirations", "Economic Precarity → Migration Aspirations"),
+                each = 3),
+  Group   = rep(c("Total", "Women", "Men"), times = 4),
+  AME     = c(ame_full_std$AME[ame_full_std$Variable == "Drought Intensity (SPEI-12, std.)"], ame_crime_women_std$AME, ame_crime_men_std$AME,
+              ame_econ_total_std$AME, ame_econ_women_std$AME, ame_econ_men_std$AME,
+              ame_full_std$AME[ame_full_std$Variable == "Crime Exposure (std.)"], ame_mig_crime_women_std$AME, ame_mig_crime_men_std$AME,
+              ame_mig_econ_total_std$AME, ame_mig_econ_women_std$AME, ame_mig_econ_men_std$AME),
+  lower   = c(ame_full_std$lower[ame_full_std$Variable == "Drought Intensity (SPEI-12, std.)"], ame_crime_women_std$lower, ame_crime_men_std$lower,
+              ame_econ_total_std$lower, ame_econ_women_std$lower, ame_econ_men_std$lower,
+              ame_full_std$lower[ame_full_std$Variable == "Crime Exposure (std.)"], ame_mig_crime_women_std$lower, ame_mig_crime_men_std$lower,
+              ame_mig_econ_total_std$lower, ame_mig_econ_women_std$lower, ame_mig_econ_men_std$lower),
+  upper   = c(ame_full_std$upper[ame_full_std$Variable == "Drought Intensity (SPEI-12, std.)"], ame_crime_women_std$upper, ame_crime_men_std$upper,
+              ame_econ_total_std$upper, ame_econ_women_std$upper, ame_econ_men_std$upper,
+              ame_full_std$upper[ame_full_std$Variable == "Crime Exposure (std.)"], ame_mig_crime_women_std$upper, ame_mig_crime_men_std$upper,
+              ame_mig_econ_total_std$upper, ame_mig_econ_women_std$upper, ame_mig_econ_men_std$upper)
+)
+
+summary_table_std # Supplementary Table S15.
+
+# ratio 
+ratio_crime_vs_drought <- summary_table_std$AME[summary_table_std$Pathway == "Crime Exposure → Migration Aspirations" & summary_table_std$Group == "Total"] /
+  summary_table_std$AME[summary_table_std$Pathway == "Drought → Crime Exposure" & summary_table_std$Group == "Total"]
+round(ratio_crime_vs_drought, 1)
+
+ratio_crime_vs_econ <- summary_table_std$AME[summary_table_std$Pathway == "Crime Exposure → Migration Aspirations" & summary_table_std$Group == "Total"] /
+  summary_table_std$AME[summary_table_std$Pathway == "Drought → Economic Precarity" & summary_table_std$Group == "Total"]
+round(ratio_crime_vs_econ, 1)
