@@ -1,0 +1,767 @@
+**R packages required:**
+library(sf)
+library(dplyr)
+library(sf)
+library(fixest)
+library(haven)
+library(tidyr)
+library(sjlabelled)
+library(rlang)
+library(lavaan)
+
+
+# Dataset must contain Latinobarómetro individual-level data and SPEI values based on geolevel1 (2002-2024).
+Variables required:
+- year (from 2002 to 2024)
+- country_label (country identification)
+- sex (women = 1, men = 0)
+- age
+- town_size ()
+- income_sufficient ("Does the salary you receive and your total family income allow you to cover your needs in a satisfactory manner?")
+- perc_job_security ("How concerned would you say you are that you will be left without work or unemployed during the next 12 months?")
+- mig_intent ("Have you and your family ever considered going to live abroad?": yes = 1, no = 0)
+- educ_level ("Respondent's level of education")
+- comp_vic_crime ("Have you or your family been a victim of a crime?": Yes, the interviewee or a famliy member has been a victim of a crime = 1, No, neither the interviewee or a famliy member has been a victim of a crime = 0)
+- geolevel1 (firs administrative unit below national level, usually province or region)
+- drought measures (spei12, spei24, spei36)
+- number of months with SPEI-12/SPEI-24/SPEI36 equal or below -1.5 to measure 'months of severe drought in the last 12 months'
+
+# Recoding variables
+dataset_edited <- dataset %>%
+  mutate(
+    # Recode SPEI values
+    drought_spei12 = spei12 *-1, # drought intensity measure (SPEI-12)
+    drought_spei24 = spei24 *-1, # drought intensity measure (SPEI-24)
+    drought_spei36 = spei36 *-1, # drought intensity measure (SPEI-36)
+    
+    # Recode income sufficiency
+    income_2 = case_when(
+      income_sufficient %in% c(1, 2) ~ 0,  # Income is sufficient
+      income_sufficient %in% c(3, 4) ~ 1,  # Income is not sufficient
+      TRUE ~ NA_real_                  # others (e.g. “don’t know”, “not applicable”) → NA
+    ),
+    
+    # Recode job concern
+    job_concern = case_when(
+      perc_job_security %in% 1:3 ~ 1,  # Yes, there is a concern
+      perc_job_security %in% 4:5 ~ 0,  # No, there is no concern or not currently employed
+      TRUE ~ NA_real_                  # others (e.g. “don’t know”, “not applicable”) → NA
+    ),
+    
+    # educ_level & tow_size# numeric codes, with negative values set to NA
+    educ_num = if_else(as.numeric(educ_level) %in% 1:5, as.numeric(educ_level), NA_real_),
+    town_num = if_else(as.numeric(town_size)  %in% 1:5, as.numeric(town_size),  NA_real_),
+    
+    # factors (for descriptives / non-lavaan models)
+    educ_level = factor(educ_num, levels = 1:5,
+                        labels = c("No Studies", "Primary", "Lower Secondary",
+                                   "Upper Secondary", "Tertiary")),
+    town_size  = factor(town_num, levels = 1:5,
+                        labels = c("1 - 20.000", "20.001 - 50.000", "50.001 - 100.000",
+                                   "100.001 and more", "Capital")),
+    
+    # this is to later use the dummies in the SEM with controls model, otherwise lavaan does not accept factor variables
+    educ2 = as.integer(educ_num == 2),
+    educ3 = as.integer(educ_num == 3),
+    educ4 = as.integer(educ_num == 4),
+    educ5 = as.integer(educ_num == 5),
+    
+    town2 = as.integer(town_num == 2),
+    town3 = as.integer(town_num == 3),
+    town4 = as.integer(town_num == 4),
+    town5 = as.integer(town_num == 5)
+  )
+
+dataset_edited <- dataset_edited %>%
+  mutate(
+    mig_intent = factor(mig_intent, levels = c(0, 1), ordered = TRUE)
+  )
+
+dataset_edited <- dataset_edited %>%
+  filter(!is.na(mig_intent)) %>%
+  mutate(
+    town_size = as.factor(town_size),
+    geolevel1 = as.factor(geolevel1),
+    year = as.factor(year),
+    mig_intent = as.numeric(as.character(mig_intent))
+  )%>%
+  rename(vic_crime_2 = comp_vic_crime)
+
+# Income and Job Concern are binary [1= income insufficiency, job concern // 0 = sufficient income, no job concern]
+dataset_edited <- dataset_edited %>%
+  mutate(
+    index1 = income_2 + job_concern  # gives 0, 1, or 2 [1 would be the most negative situation, while 0 the most positive]
+  )
+
+# Violent contexts - historical average and year based, by geolevel1
+dataset_edited <- dataset_edited %>%
+  group_by(geolevel1) %>%
+  mutate(crime_context = mean(vic_crime_2, na.rm = TRUE)) %>%
+  ungroup() %>%
+  group_by(geolevel1, year) %>%
+  mutate(crime_context_year = mean(vic_crime_2, na.rm = TRUE)) %>%
+  ungroup()
+
+
+#################### STRUCTURAL EQUATION MODELLING (SEM) ###############################
+#---------------------- RESIDUALS for fixed-effects ---------------------
+# Clean numeric variables
+dataset_SEM <- dataset_edited %>%
+  mutate(
+    drought_spei12  = as.numeric(gsub(",", ".", drought_spei12)),
+    drought_spei24  = as.numeric(gsub(",", ".", drought_spei24)),
+    drought_spei36  = as.numeric(gsub(",", ".", drought_spei36)),
+    mig_intent   = as.numeric(gsub(",", ".", mig_intent)),
+    vic_crime_2  = as.numeric(gsub(",", ".", vic_crime_2)),
+  ) %>%
+  filter(!is.na(drought_spei12),
+         !is.na(drought_spei24),
+         !is.na(drought_spei36),
+         !is.na(mig_intent),
+         !is.na(vic_crime_2),
+         !is.na(geolevel1))
+
+# Residualise SPEI12/24/36 to simulate geolevel1 and year fixed effects.
+# We do not residualise other variables as they are individual-level survey responses. 
+# Residualising them would instead estimate deviations of individuals from the geolevel1-year mean.
+drought_12 <- feols(drought_spei12 ~ 1 | geolevel1 + year,
+                    data = dataset_SEM)
+dataset_SEM$spei12_resid <- resid(drought_12)
+
+drought_24 <- feols(drought_spei24 ~ 1 | geolevel1 + year,
+                    data = dataset_SEM)
+dataset_SEM$spei24_resid <- resid(drought_24)
+
+drought_36 <- feols(drought_spei36 ~ 1 | geolevel1 + year,
+                    data = dataset_SEM)
+dataset_SEM$spei36_resid <- resid(drought_36)
+
+months_12 <- feols(drought_spei12_n1.5_sum12 ~ 1 | geolevel1 + year, # refers to months of severe droughts (SPEI-12) in the last 12 months
+                   data = dataset_SEM)
+dataset_SEM$months12_resid <- resid(months_12)
+
+months_24 <- feols(drought_spei24_n1.5_sum12 ~ 1 | geolevel1 + year, # refers to months of severe droughts (SPEI-24) in the last 12 months
+                   data = dataset_SEM)
+dataset_SEM$months24_resid <- resid(months_24)
+
+months_36 <- feols(drought_spei36_n1.5_sum12 ~ 1 | geolevel1 + year, # refers to months of severe droughts (SPEI-36) in the last 12 months
+                   data = dataset_SEM)
+dataset_SEM$months36_resid <- resid(months_36)
+
+# Check
+summary(dataset_SEM$spei36_resid)
+summary(dataset_SEM$spei24_resid)
+summary(dataset_SEM$spei12_resid)
+
+#---------------------- Drop missing values -------------------------
+vars_selected_sem <- c(
+  "mig_intent", "vic_crime_2", "index1",
+  "spei12_resid",
+  "age", "educ2", "educ3", "educ4", "educ5",
+  "town2", "town3", "town4", "town5",
+  "geolevel1", "sex"
+)
+
+dataset_SEM <- dataset_SEM %>%
+  tidyr::drop_na(dplyr::all_of(vars_selected_sem)) # should be 333,705 observations
+
+#---------------------- Subsamples --------------------------
+women_SEM <- dataset_SEM %>%
+  filter(sex == 1)
+men_SEM <- dataset_SEM %>%
+  filter(sex == 0)
+
+#---------------------- BASELINE MODEL  (drought → violence → migration) ------------------
+model_SEM <- '
+  vic_crime_2   ~ a*spei12_resid
+  mig_intent    ~ b*vic_crime_2 + c*spei12_resid
+  indirect      := a*b
+  total         := c + (a*b)
+'
+
+fit_1 <- sem(model_SEM,
+             data = dataset_SEM, # Change the 'data' to obtain results separately for men and women (men_SEM // women_SEM) 
+             ordered = c("vic_crime_2","mig_intent"), 
+             estimator = "WLSMV")
+summary(fit_1)
+
+#---------------------- BASELINE with CONTROLS -------------
+model_SEM_controls <- '
+  # Mediator equation
+  vic_crime_2 ~ a*spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+
+  # Outcome equation
+  mig_intent  ~ b*vic_crime_2 + c*spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+
+  # Indirect and total effects
+  indirect := a*b
+  total    := c + indirect
+'
+
+fit_controls <- sem(model_SEM_controls,
+                    data = dataset_SEM,       # Change the 'data' to obtain results separately for men and women (men_SEM // women_SEM) - Fig. 2 & Supplementary Table S12. 
+                    ordered = c("vic_crime_2","mig_intent"),
+                    estimator = "WLSMV")
+
+summary(fit_controls)
+# Change the 'data' to obtain results separately for men and women (men_SEM // women_SEM) - Fig. 2 & Supplementary Table S12.
+# Replace spei12_resid by spei24_resid. Change the 'data' to obtain results separately for men and women (men_SEM // women_SEM) - Supplementary Table S20.
+# Replace spei12_resid by spei36_resid. Change the 'data' to obtain results separately for men and women (men_SEM // women_SEM) - Supplementary Table S21.
+# Replace spei12_resid by months12_resid. Change the 'data' to obtain results separately for men and women (men_SEM // women_SEM) - Supplementary Table S22.
+# Replace spei12_resid by months24_resid. Change the 'data' to obtain results separately for men and women (men_SEM // women_SEM) - Supplementary Table S23.
+# Using spei12_resid and dataset_SEM, export results filtering by country_label - Supplementary Table S24.
+
+#---------------------- MULTIPLE MEDIATORS ---------
+# Income and Job Concern are binary [1= income insufficiency, job concern // 0 = sufficient income, no job concern]
+# Index1 gives 0, 1, or 2 [2 would be the most negative situation, while 0 the most positive]
+model_multiple_mediators <- '
+  # ----------------
+  # Mediator equations
+  vic_crime_2 ~ a1*spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+  index1      ~ a2*spei12_resid + age + educ2 + educ3 + educ4 + educ5 
+
+  # Correlated mediators
+  vic_crime_2 ~~ index1
+
+  # Outcome equation
+  mig_intent  ~ b1*vic_crime_2 + b2*index1 +
+                c1*spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+
+  # ----------------
+  # Indirect effects
+  indirect_crime     := a1*b1
+  indirect_index1    := a2*b2
+
+  # ----------------
+  # Total effect
+  total_direct        := c1
+  total_indirect      := indirect_crime + indirect_index1
+  total               := total_direct + total_indirect
+'
+
+fit_multi <- sem(model_multiple_mediators,
+                 data = dataset_SEM,
+                 ordered = c("vic_crime_2","index1","mig_intent"),
+                 estimator = "WLSMV"
+)
+
+summary(fit_multi) 
+# Change the 'data' to obtain results separately for men and women (men_SEM // women_SEM) - Supplementary Fig. S3 & Table S14.
+
+
+#-------------------------- Probability estimations based on SEM with controls ----------------------
+pe <- parameterEstimates(fit_controls, standardized = FALSE)
+
+# thresholds for the two ordered outcomes
+tau_crime <- pe %>% filter(lhs == "vic_crime_2", op == "|") %>% pull(est)
+tau_mig   <- pe %>% filter(lhs == "mig_intent",  op == "|") %>% pull(est)
+
+# unstandardized path coefficients
+a <- pe %>% filter(lhs == "vic_crime_2", rhs == "spei12_resid") %>% pull(est)  # drought -> crime
+c <- pe %>% filter(lhs == "mig_intent",  rhs == "spei12_resid") %>% pull(est)  # drought -> migration
+b <- pe %>% filter(lhs == "mig_intent",  rhs == "vic_crime_2")  %>% pull(est)  # crime -> migration
+
+# means of the control variables in the mediator equation
+ctrl_vars <- c("age", "educ2", "educ3", "educ4", "educ5", "town2", "town3", "town4", "town5")
+ctrl_coefs <- sapply(ctrl_vars, function(v) pe %>% filter(lhs == "vic_crime_2", rhs == v) %>% pull(est))
+ctrl_means <- sapply(ctrl_vars, function(v) mean(dataset_SEM[[v]], na.rm = TRUE))
+
+baseline_latent <- sum(ctrl_coefs * ctrl_means)  # controls held at their means
+
+sd_drought <- sd(dataset_SEM$spei12_resid, na.rm = TRUE)
+
+latent_low  <- a * 0          + baseline_latent   # drought at mean
+latent_high <- a * sd_drought + baseline_latent   # drought at mean + 1 SD
+
+p_crime_low  <- pnorm(latent_low  - tau_crime)
+p_crime_high <- pnorm(latent_high - tau_crime)
+
+pp_drought_on_crime <- (p_crime_high - p_crime_low) * 100
+pp_drought_on_crime
+
+# crime -> migration
+ctrl_vars_mig <- c("age", "educ2", "educ3", "educ4", "educ5", "town2", "town3", "town4", "town5")
+ctrl_coefs_mig <- sapply(ctrl_vars_mig, function(v) pe %>% filter(lhs == "mig_intent", rhs == v) %>% pull(est))
+ctrl_means_mig <- sapply(ctrl_vars_mig, function(v) mean(dataset_SEM[[v]], na.rm = TRUE))
+
+baseline_latent_mig <- c * mean(dataset_SEM$spei12_resid, na.rm = TRUE) + sum(ctrl_coefs_mig * ctrl_means_mig)
+
+latent_mig_crime0 <- b * 0 + baseline_latent_mig
+latent_mig_crime1 <- b * 1 + baseline_latent_mig
+
+p_mig_crime0 <- pnorm(latent_mig_crime0 - tau_mig)
+p_mig_crime1 <- pnorm(latent_mig_crime1 - tau_mig)
+
+pp_crime_on_mig <- (p_mig_crime1 - p_mig_crime0) * 100
+pp_crime_on_mig
+
+# Predict at the person-level, not at the mean
+data_pred <- dataset_SEM
+latent_mediator_base <- with(data_pred,
+                             a * spei12_resid +
+                               ctrl_coefs["age"]   * age   +
+                               ctrl_coefs["educ2"] * educ2 + ctrl_coefs["educ3"] * educ3 +
+                               ctrl_coefs["educ4"] * educ4 + ctrl_coefs["educ5"] * educ5 +
+                               ctrl_coefs["town2"] * town2 + ctrl_coefs["town3"] * town3 +
+                               ctrl_coefs["town4"] * town4 + ctrl_coefs["town5"] * town5
+)
+
+latent_mediator_plus1sd <- latent_mediator_base + a * sd_drought
+
+p_base  <- pnorm(latent_mediator_base  - tau_crime)
+p_plus  <- pnorm(latent_mediator_plus1sd - tau_crime)
+
+ame_drought_on_crime <- mean(p_plus - p_base) * 100
+ame_drought_on_crime
+
+# person-level AME for crime -> migration
+latent_mig_base_orig <- with(dataset_SEM,
+                             c * spei12_resid +
+                               ctrl_coefs_mig["age"]   * age   +
+                               ctrl_coefs_mig["educ2"] * educ2 + ctrl_coefs_mig["educ3"] * educ3 +
+                               ctrl_coefs_mig["educ4"] * educ4 + ctrl_coefs_mig["educ5"] * educ5 +
+                               ctrl_coefs_mig["town2"] * town2 + ctrl_coefs_mig["town3"] * town3 +
+                               ctrl_coefs_mig["town4"] * town4 + ctrl_coefs_mig["town5"] * town5
+)
+
+p_mig_crime0_orig <- pnorm(latent_mig_base_orig + b * 0 - tau_mig)
+p_mig_crime1_orig <- pnorm(latent_mig_base_orig + b * 1 - tau_mig)
+
+point_crime_on_mig <- mean(p_mig_crime1_orig - p_mig_crime0_orig) * 100
+point_crime_on_mig
+
+set.seed(123)
+n_boot <- 200   
+
+# storage
+boot_drought_on_crime <- numeric(n_boot)
+boot_crime_on_mig     <- numeric(n_boot)
+
+n <- nrow(dataset_SEM)
+
+for (i in 1:n_boot) {
+  
+  idx <- sample(seq_len(n), n, replace = TRUE)
+  boot_data <- dataset_SEM[idx, ]
+  
+  fit_b <- tryCatch(
+    sem(model_SEM_controls, data = boot_data,
+        ordered = c("vic_crime_2", "mig_intent"), estimator = "WLSMV"),
+    error = function(e) NULL
+  )
+  
+  if (is.null(fit_b)) {
+    boot_drought_on_crime[i] <- NA
+    boot_crime_on_mig[i]     <- NA
+    next
+  }
+  
+  pe_b <- parameterEstimates(fit_b, standardized = FALSE)
+  
+  tau_crime_b <- pe_b %>% filter(lhs == "vic_crime_2", op == "|") %>% pull(est)
+  tau_mig_b   <- pe_b %>% filter(lhs == "mig_intent",  op == "|") %>% pull(est)
+  a_b <- pe_b %>% filter(lhs == "vic_crime_2", rhs == "spei12_resid") %>% pull(est)
+  b_b <- pe_b %>% filter(lhs == "mig_intent",  rhs == "vic_crime_2")  %>% pull(est)
+  
+  ctrl_vars <- c("age", "educ2", "educ3", "educ4", "educ5", "town2", "town3", "town4", "town5")
+  ctrl_coefs_b <- sapply(ctrl_vars, function(v)
+    pe_b %>% filter(lhs == "vic_crime_2", rhs == v) %>% pull(est))
+  ctrl_coefs_mig_b <- sapply(ctrl_vars, function(v)
+    pe_b %>% filter(lhs == "mig_intent", rhs == v) %>% pull(est))
+  c_b <- pe_b %>% filter(lhs == "mig_intent", rhs == "spei12_resid") %>% pull(est)
+  
+  sd_drought_b <- sd(boot_data$spei12_resid, na.rm = TRUE)
+  
+  # drought -> crime, person-level AME
+  latent_base <- with(boot_data,
+                      a_b * spei12_resid +
+                        ctrl_coefs_b["age"]   * age   +
+                        ctrl_coefs_b["educ2"] * educ2 + ctrl_coefs_b["educ3"] * educ3 +
+                        ctrl_coefs_b["educ4"] * educ4 + ctrl_coefs_b["educ5"] * educ5 +
+                        ctrl_coefs_b["town2"] * town2 + ctrl_coefs_b["town3"] * town3 +
+                        ctrl_coefs_b["town4"] * town4 + ctrl_coefs_b["town5"] * town5
+  )
+  latent_plus1sd <- latent_base + a_b * sd_drought_b
+  
+  boot_drought_on_crime[i] <- mean(pnorm(latent_plus1sd - tau_crime_b) -
+                                     pnorm(latent_base    - tau_crime_b)) * 100
+  
+  # crime -> migration, person-level AME (vic_crime_2: 0 -> 1)
+  latent_mig_base <- with(boot_data,
+                          c_b * spei12_resid +
+                            ctrl_coefs_mig_b["age"]   * age   +
+                            ctrl_coefs_mig_b["educ2"] * educ2 + ctrl_coefs_mig_b["educ3"] * educ3 +
+                            ctrl_coefs_mig_b["educ4"] * educ4 + ctrl_coefs_mig_b["educ5"] * educ5 +
+                            ctrl_coefs_mig_b["town2"] * town2 + ctrl_coefs_mig_b["town3"] * town3 +
+                            ctrl_coefs_mig_b["town4"] * town4 + ctrl_coefs_mig_b["town5"] * town5
+  )
+  latent_mig_crime0 <- latent_mig_base + b_b * 0
+  latent_mig_crime1 <- latent_mig_base + b_b * 1
+  
+  boot_crime_on_mig[i] <- mean(pnorm(latent_mig_crime1 - tau_mig_b) -
+                                 pnorm(latent_mig_crime0 - tau_mig_b)) * 100
+  
+  if (i %% 20 == 0) message("Bootstrap ", i, " of ", n_boot, " done")
+}
+
+point_drought_on_crime <- ame_drought_on_crime      
+point_crime_on_mig     <- pp_crime_on_mig           
+
+ci_dc <- quantile(boot_drought_on_crime, c(0.025, 0.975), na.rm = TRUE)
+ci_cm <- quantile(boot_crime_on_mig,     c(0.025, 0.975), na.rm = TRUE)
+
+pp_table <- data.frame(
+  Pathway = c("Drought (per 1 SD) → Crime exposure",
+              "Crime exposure → Migration aspirations"),
+  AME_pp  = round(c(point_drought_on_crime, point_crime_on_mig), 1),
+  CI95_lower = round(c(ci_dc[1], ci_cm[1]), 1),
+  CI95_upper = round(c(ci_dc[2], ci_cm[2]), 1)
+)
+
+pp_table # Supplementary Table S13.
+# ------------------------- Testing coefficients based on gender ------------------
+# ── Models (unlabelled for multigroup) ───────────────────────────────────────
+model_SEM_mg <- '
+  vic_crime_2 ~ spei12_resid
+  mig_intent  ~ vic_crime_2 + spei12_resid
+'
+model_controls_mg <- '
+  vic_crime_2 ~ spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+  mig_intent  ~ vic_crime_2 + spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+'
+model_multi_mg <- '
+  vic_crime_2 ~ spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+  index1      ~ spei12_resid + age + educ2 + educ3 + educ4 + educ5
+  vic_crime_2 ~~ index1
+  mig_intent  ~ vic_crime_2 + index1 + spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+'
+# ── Fit free and constrained models ──────────────────────────────────────────
+# Baseline
+fit_mg_free <- sem(model_SEM_mg,
+                   data = dataset_SEM, group = "sex",
+                   ordered = c("vic_crime_2", "mig_intent"),
+                   estimator = "WLSMV", test = "scaled.shifted")
+
+fit_mg_constrained <- sem(model_SEM_mg,
+                          data = dataset_SEM, group = "sex",
+                          group.equal = "regressions",
+                          ordered = c("vic_crime_2", "mig_intent"),
+                          estimator = "WLSMV", test = "scaled.shifted")
+# Controls
+fit_controls_free <- sem(model_controls_mg,
+                         data = dataset_SEM, group = "sex",
+                         ordered = c("vic_crime_2", "mig_intent"),
+                         estimator = "WLSMV", test = "scaled.shifted")
+
+fit_controls_constrained <- sem(model_controls_mg,
+                                data = dataset_SEM, group = "sex",
+                                group.equal = "regressions",
+                                ordered = c("vic_crime_2", "mig_intent"),
+                                estimator = "WLSMV", test = "scaled.shifted")
+# Multiple mediators
+fit_multi_free <- sem(model_multi_mg,
+                      data = dataset_SEM, group = "sex",
+                      ordered = c("vic_crime_2", "mig_intent", "index1"),
+                      estimator = "WLSMV", test = "scaled.shifted")
+
+fit_multi_constrained <- sem(model_multi_mg,
+                             data = dataset_SEM, group = "sex",
+                             group.equal = "regressions",
+                             ordered = c("vic_crime_2", "mig_intent", "index1"),
+                             estimator = "WLSMV", test = "scaled.shifted")
+
+# ── LRT tests ─────────────────────────────────────────────────────────────────
+lavTestLRT(fit_mg_free,       fit_mg_constrained,       method = "satorra.2000")
+lavTestLRT(fit_controls_free, fit_controls_constrained, method = "satorra.2000")
+lavTestLRT(fit_multi_free,    fit_multi_constrained,    method = "satorra.2000")
+
+# ── Wald tests: specific paths of interest ────────────────────────────────────
+# Baseline:  .p1.=drought→crime, .p2.=crime→migration
+lavTestWald(fit_mg_free,
+            constraints = '.p1. == .p14.\n.p2. == .p15.')
+# Controls:  .p1.=drought→crime, .p11.=crime→migration
+lavTestWald(fit_controls_free,
+            constraints = '.p1. == .p95.\n.p11. == .p105.')
+# Multiple mediators: .p1.=drought→crime, .p18.=crime→migration, .p19.=index1→migration
+lavTestWald(fit_multi_free,
+            constraints = '.p1. == .p108.\n.p18. == .p125.\n.p19. == .p126.')
+
+# ── Score tests: which paths drive overall difference ─────────────────────────
+lavTestScore(fit_mg_constrained)$uni
+lavTestScore(fit_controls_constrained)$uni
+lavTestScore(fit_multi_constrained)$uni
+
+# ── Education/age/town coefficients by sex (controls model) ───────────────────
+signif_stars <- function(p) {
+  ifelse(p < 0.001, "***",
+         ifelse(p < 0.01, "**",
+                ifelse(p < 0.05, "*",
+                       ifelse(p < 0.1, "+", ""))))
+}
+
+parameterEstimates(fit_controls_free, standardized = TRUE) %>%
+  filter(op == "~") %>%
+  dplyr::select(group, lhs, rhs, std.all, pvalue) %>%
+  filter(rhs %in% c("educ2", "educ3", "educ4", "educ5",
+                    "town2", "town3", "town4", "town5", "age")) %>%
+  mutate(
+    group = ifelse(group == 1, "Men", "Women"),
+    coef  = paste0(formatC(round(std.all, 3), format = "f", digits = 3),
+                   signif_stars(pvalue))
+  ) %>%
+  dplyr::select(group, lhs, rhs, coef) %>%
+  pivot_wider(names_from = group, values_from = coef) %>%
+  rename(Equation = lhs, Predictor = rhs) %>%
+  mutate(
+    Equation = case_when(
+      Equation == "vic_crime_2" ~ "Crime Exposure",
+      Equation == "mig_intent"  ~ "Migration Aspirations",
+      TRUE ~ Equation
+    ),
+    Predictor = case_when(
+      Predictor == "age"   ~ "Age",
+      Predictor == "educ2" ~ "Primary",
+      Predictor == "educ3" ~ "Lower Secondary",
+      Predictor == "educ4" ~ "Upper Secondary",
+      Predictor == "educ5" ~ "Tertiary",
+      Predictor == "town2" ~ "20,001-50,000",
+      Predictor == "town3" ~ "50,001-100,000",
+      Predictor == "town4" ~ "+100,000",
+      Predictor == "town5" ~ "Capital",
+      TRUE ~ Predictor
+    )
+  )
+
+# ── Indirect effects with group-specific labels ───────────────────────────────
+model_multi_mg_indirect <- '
+  vic_crime_2 ~ c(a1, a2)*spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+  index1      ~ c(a3, a4)*spei12_resid + age + educ2 + educ3 + educ4 + educ5
+  vic_crime_2 ~~ index1
+  mig_intent  ~ c(b1, b2)*vic_crime_2 + c(b3, b4)*index1 +
+                c(c1, c2)*spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+
+  # Group 1 = males, Group 2 = females
+  indirect_crime_men   := a1*b1
+  indirect_crime_women := a2*b2
+  diff_indirect_crime  := indirect_crime_women - indirect_crime_men
+
+  indirect_econ_men    := a3*b3
+  indirect_econ_women  := a4*b4
+  diff_indirect_econ   := indirect_econ_women - indirect_econ_men
+
+  diff_mediators_men   := indirect_crime_men   - indirect_econ_men
+  diff_mediators_women := indirect_crime_women - indirect_econ_women
+'
+
+fit_mg_multi_indirect <- sem(model_multi_mg_indirect,
+                             data = dataset_SEM, group = "sex",
+                             ordered = c("vic_crime_2", "mig_intent", "index1"),
+                             estimator = "WLSMV", test = "scaled.shifted")
+
+# Supplementary Table S17.
+parameterEstimates(fit_mg_multi_indirect, standardized = TRUE) %>%
+  filter(op == ":=")
+
+# ── Total sample: compare indirect effects of both mediators ──────────────────
+model_multiple_mediators <- '
+  vic_crime_2 ~ a1*spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+  index1      ~ a2*spei12_resid + age + educ2 + educ3 + educ4 + educ5
+  vic_crime_2 ~~ index1
+  mig_intent  ~ b1*vic_crime_2 + b2*index1 +
+                c1*spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+
+  indirect_crime  := a1*b1
+  indirect_index1 := a2*b2
+  total_direct    := c1
+  total_indirect  := indirect_crime + indirect_index1
+  total           := total_direct + total_indirect
+  diff_mediators  := indirect_crime - indirect_index1
+'
+fit_multi_test <- sem(model_multiple_mediators,
+                      data = dataset_SEM,
+                      ordered = c("vic_crime_2", "mig_intent", "index1"),
+                      estimator = "WLSMV")
+
+# Supplementary Table S16.
+parameterEstimates(fit_multi_test, standardized = TRUE) %>%
+  filter(op == ":=")
+
+# Comparing income, job concern, and crime separately as mediators
+model_three_med_mg <- '
+  vic_crime_2 ~ a1*spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+  income_2    ~ a2*spei12_resid + age + educ2 + educ3 + educ4 + educ5
+  job_concern ~ a3*spei12_resid + age + educ2 + educ3 + educ4 + educ5
+
+  # Correlations between mediators
+  vic_crime_2 ~~ income_2
+  vic_crime_2 ~~ job_concern
+  income_2    ~~ job_concern
+
+  mig_intent  ~ b1*vic_crime_2 + b2*income_2 + b3*job_concern +
+                c1*spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+
+  # Indirect effects
+  indirect_crime   := a1*b1
+  indirect_income  := a2*b2
+  indirect_job     := a3*b3
+
+  # Total indirect
+  total_indirect   := indirect_crime + indirect_income + indirect_job
+  total_direct     := c1
+  total            := total_direct + total_indirect
+
+  # Pairwise comparisons
+  diff_crime_income := indirect_crime - indirect_income
+  diff_crime_job    := indirect_crime - indirect_job
+  diff_income_job   := indirect_income - indirect_job
+'
+
+fit_three_med <- sem(model_three_med_mg,
+                     data = dataset_SEM,
+                     ordered = c("vic_crime_2", "mig_intent", "income_2", "job_concern"),
+                     estimator = "WLSMV")
+
+
+# Supplementary Table S18.
+parameterEstimates(fit_three_med, standardized = TRUE) %>%
+  filter(op == ":=")
+
+# sample by sex
+model_three_med_mg_indirect <- '
+  vic_crime_2 ~ c(a1, a2)*spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+  income_2    ~ c(a3, a4)*spei12_resid + age + educ2 + educ3 + educ4 + educ5
+  job_concern ~ c(a5, a6)*spei12_resid + age + educ2 + educ3 + educ4 + educ5
+
+  vic_crime_2 ~~ income_2
+  vic_crime_2 ~~ job_concern
+  income_2    ~~ job_concern
+
+  mig_intent  ~ c(b1, b2)*vic_crime_2 + c(b3, b4)*income_2 + c(b5, b6)*job_concern +
+                c(c1, c2)*spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+
+  # Group 1 = males, Group 2 = females
+  indirect_crime_m  := a1*b1
+  indirect_crime_f  := a2*b2
+  indirect_income_m := a3*b3
+  indirect_income_f := a4*b4
+  indirect_job_m    := a5*b5
+  indirect_job_f    := a6*b6
+
+  diff_crime  := indirect_crime_f  - indirect_crime_m
+  diff_income := indirect_income_f - indirect_income_m
+  diff_job    := indirect_job_f    - indirect_job_m
+
+  diff_crime_income_f := indirect_crime_f - indirect_income_f
+  diff_crime_job_f    := indirect_crime_f - indirect_job_f
+  diff_income_job_f   := indirect_income_f - indirect_job_f
+
+  diff_crime_income_m := indirect_crime_m - indirect_income_m
+  diff_crime_job_m    := indirect_crime_m - indirect_job_m
+  diff_income_job_m   := indirect_income_m - indirect_job_m
+'
+
+fit_three_med_mg <- sem(model_three_med_mg_indirect,
+                        data = dataset_SEM,
+                        group = "sex",
+                        ordered = c("vic_crime_2", "mig_intent", "income_2", "job_concern"),
+                        estimator = "WLSMV",
+                        test = "scaled.shifted")
+
+
+# Supplementary Table S19
+parameterEstimates(fit_three_med_mg, standardized = TRUE) %>%
+  filter(op == ":=") %>%
+  dplyr::select(label, est, se, z, pvalue, std.all)
+
+
+# ----------------------------- Most & Least Violent areas within Countries --------------
+# ── 1. Pooled long-run version (Top and bottom 20% within LATAM & within each country) ─────────────────────────────────────────
+geo_vic <- dataset_edited |>
+  filter(!is.na(vic_crime_2)) |>
+  group_by(country_label, geolevel1) |>
+  summarise(n_resp = n(),
+            n_years = n_distinct(year),
+            share_victims = mean(vic_crime_2 == 1),
+            .groups = "drop") |>
+  filter(n_resp >= 50)          # drop very thin geolevel1
+geo_vic$n_resp
+
+geo_vic <- geo_vic |>
+  group_by(country_label) |>
+  mutate(viol_country = case_when(share_victims <= quantile(share_victims, 0.2) ~ "Least violent",
+                                  share_victims >= quantile(share_victims, 0.8) ~ "Most violent",
+                                  TRUE ~ "Middle")) |>
+  ungroup()
+
+# checks
+geo_vic |> count(viol_latam)
+geo_vic |> count(country_label, viol_country) |> tidyr::pivot_wider(names_from = viol_country, values_from = n)
+
+# ── 2. Persistent version: in the tail in >= k survey years (this is to avoid peaks in 1 year)───────────────────
+k <- 3
+geo_year <- dataset_edited |>
+  filter(!is.na(vic_crime_2)) |>
+  group_by(country_label, geolevel1, year) |>
+  summarise(n = n(), share = mean(vic_crime_2 == 1), .groups = "drop") |>
+  filter(n >= 30) |>                                  # minimum cell size per geolevel-year
+  group_by(country_label, year) |>
+  mutate(top_ctry = share >= quantile(share, 0.8),
+         bot_ctry = share <= quantile(share, 0.2)) |>
+  ungroup()
+
+persist <- geo_year |>
+  group_by(country_label, geolevel1) |>
+  summarise(yrs_obs = n(),
+            across(c(top_ctry, bot_ctry), sum),
+            .groups = "drop") |>
+  mutate(
+    viol_country_persist = case_when(top_ctry >= k & bot_ctry == 0 ~ "Most violent",
+                                     bot_ctry >= k & top_ctry == 0 ~ "Least violent",
+                                     TRUE ~ "Other")
+    )
+
+persist |> count(country_label, viol_country_persist)
+
+# ── 3. Merge back to the individual data ──────────────────────────────────────
+dataset_SEM2 <- dataset_SEM |>
+  select(-any_of(c("viol_country", "viol_country_persist"))) |>
+  left_join(select(geo_vic, country_label, geolevel1, viol_latam, viol_country),
+            by = c("country_label", "geolevel1")) |>
+  left_join(select(persist, country_label, geolevel1,
+                   viol_latam_persist, viol_country_persist),
+            by = c("country_label", "geolevel1"))
+
+# ── 4. Sample splits ────────
+most_violent_country <- dataset_SEM2 |>
+  filter(viol_country == "Most violent")
+least_violent_country <- dataset_SEM2 |>
+  filter(viol_country == "Least violent")
+
+most_violent_country_p <- dataset_SEM2 |>
+  filter(viol_country_persist == "Most violent")
+least_violent_country_p <- dataset_SEM2 |>
+  filter(viol_country_persist == "Least violent")
+
+#--------- SEM with controls 
+model_SEM_controls <- '
+  # Mediator equation
+  vic_crime_2 ~ a*spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+
+  # Outcome equation
+  mig_intent  ~ b*vic_crime_2 + c*spei12_resid + age + educ2 + educ3 + educ4 + educ5 + town2 + town3 + town4 + town5
+
+  # Indirect and total effects
+  indirect := a*b
+  total    := c + indirect
+'
+
+fit_controls1 <- sem(model_SEM_controls,
+                    data = dataset_SEM,        
+                    ordered = c("vic_crime_2","mig_intent"),
+                    estimator = "WLSMV")
+
+summary(fit_controls1)
+# Change the 'data' to obtain results separately for most and least violent areas (most_violent_country // least_violent_country) - Supplementary Table S25 (I).
+# Change the 'data' to obtain results separately for most and least violent areas (most_violent_country_p // least_violent_country_p) - Supplementary Table S25 (II).
+
+
