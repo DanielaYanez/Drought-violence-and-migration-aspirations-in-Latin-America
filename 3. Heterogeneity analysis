@@ -1,0 +1,647 @@
+**R packages required:**
+library(sf)
+library(dplyr)
+library(fixest)
+library(haven)
+library(tidyr)
+library(sjlabelled)
+library(rlang)
+library(ggplot2)
+library(patchwork)
+
+# Dataset must contain Latinobarómetro individual-level data and SPEI values based on geolevel1 (2002-2024).
+Variables required:
+- year (from 2002 to 2024)
+- country_label (country identification)
+- sex (women = 1, men = 0)
+- age
+- town_size ()
+- income_sufficient ("Does the salary you receive and your total family income allow you to cover your needs in a satisfactory manner?")
+- perc_job_security ("How concerned would you say you are that you will be left without work or unemployed during the next 12 months?")
+- mig_intent ("Have you and your family ever considered going to live abroad?": yes = 1, no = 0)
+- educ_level ("Respondent's level of education")
+- comp_vic_crime ("Have you or your family been a victim of a crime?": Yes, the interviewee or a famliy member has been a victim of a crime = 1, No, neither the interviewee or a famliy member has been a victim of a crime = 0)
+- geolevel1 (first administrative unit below national level, usually province or region)
+- drought measures (spei12, spei24, spei36)
+- number of months with SPEI-12/SPEI-24/SPEI36 equal or below -1.5 to measure 'months of severe drought in the last 12 months'
+
+# Recoding variables
+dataset_edited <- dataset %>%
+  mutate(
+    # Recode SPEI values
+    drought_spei12 = spei12 *-1, # drought intensity measure (SPEI-12)
+    drought_spei24 = spei24 *-1, # drought intensity measure (SPEI-24)
+    drought_spei36 = spei36 *-1, # drought intensity measure (SPEI-36)
+    
+    # Recode income sufficiency
+    income_2 = case_when(
+      income_sufficient %in% c(1, 2) ~ 0,  # Income is sufficient
+      income_sufficient %in% c(3, 4) ~ 1,  # Income is not sufficient
+      TRUE ~ NA_real_                  # others (e.g. “don’t know”, “not applicable”) → NA
+    ),
+    
+    # Recode job concern
+    job_concern = case_when(
+      perc_job_security %in% 1:3 ~ 1,  # Yes, there is a concern
+      perc_job_security %in% 4:5 ~ 0,  # No, there is no concern or not currently employed
+      TRUE ~ NA_real_                  # others (e.g. “don’t know”, “not applicable”) → NA
+    ),
+    
+    # educ_level: convert, recode all negative labels to NA, set reference
+    educ_level = haven::as_factor(educ_level),
+    educ_level = case_when(
+      educ_level %in% c("Other", "Not asked", "Not applicable", 
+                        "No answer", "Don't know") ~ NA_character_,
+      TRUE ~ as.character(educ_level)
+    ),
+    educ_level = factor(educ_level,
+                        levels = c("No Studies", "Primary", "Lower Secondary",
+                                   "Upper Secondary", "Tertiary")),
+    
+    # town_size: recode -4 to NA, set reference
+    town_size = haven::as_factor(town_size),       # <-- convert haven_labelled to factor first
+    town_size = na_if(town_size, "-4"),
+    town_size = droplevels(town_size),
+    town_size = relevel(town_size, ref = 1)
+  )
+
+dataset_edited <- dataset_edited %>%
+  mutate(
+    mig_intent = factor(mig_intent, levels = c(0, 1), ordered = TRUE)
+  )
+
+dataset_edited <- dataset_edited %>%
+  filter(!is.na(mig_intent)) %>%
+  mutate(
+    town_size = as.factor(town_size),
+    geolevel1 = as.factor(geolevel1),
+    year = as.factor(year),
+    mig_intent = as.numeric(as.character(mig_intent))
+  )%>%
+  rename(vic_crime_2 = comp_vic_crime)
+
+dataset_edited <- dataset_edited %>%
+  mutate(
+    town_size = factor(
+      case_when(
+        as.numeric(dataset_edited$town_size) == 1 ~ "1 - 20.000",
+        as.numeric(dataset_edited$town_size) == 2 ~ "20.001 - 50.000",
+        as.numeric(dataset_edited$town_size) == 3 ~ "50.001 - 100.000",
+        as.numeric(dataset_edited$town_size) == 4 ~ "100.001 and more",
+        as.numeric(dataset_edited$town_size) == 5 ~ "Capital",
+        TRUE ~ NA_character_
+      ),
+      levels = c("1 - 20.000", "20.001 - 50.000",
+                 "50.001 - 100.000", "100.001 and more", "Capital")
+    )
+  )
+
+# --------------------------- HETEROGENEITY PER COUNTRY ---------------------
+run_heterogeneity_country <- function(data, climate_var = "drought_spei12",
+                                      outcome_var = "mig_intent") {
+  data <- data |>
+    dplyr::filter(!is.na(.data[[outcome_var]]), !is.na(.data[[climate_var]]),
+                  !is.na(sex), !is.na(geolevel1), !is.na(year), !is.na(country_label))
+  
+  data$sex           <- factor(data$sex, levels = c(0, 1), labels = c("Male","Female"))
+  data$country_label <- factor(data$country_label)
+  data$educ_level    <- factor(data$educ_level)
+  data$town_size     <- factor(data$town_size)
+  
+  fml <- as.formula(paste0(outcome_var, " ~ ", climate_var,
+                           " * country_label + sex + age + educ_level + town_size | year"))
+  m <- feglm(fml, data = data, family = binomial("logit"),
+             cluster = "geolevel1", se = "cluster")
+  
+  results <- lapply(levels(data$country_label), function(ctry) {
+    newdata <- data.frame(
+      sex           = factor(c("Male","Female","Male","Female"), levels = levels(data$sex)),
+      country_label = factor(ctry, levels = levels(data$country_label)),
+      age           = mean(data$age, na.rm = TRUE),
+      educ_level    = factor(levels(data$educ_level)[1], levels = levels(data$educ_level)),
+      town_size     = factor(levels(data$town_size)[1],  levels = levels(data$town_size)),
+      scenario      = c("0sd","0sd","1sd","1sd")
+    )
+    newdata[[climate_var]] <- ifelse(newdata$scenario == "1sd", 1, 0)
+    
+    bhat <- coef(m); V <- vcov(m)
+    set.seed(123)
+    beta_sim <- MASS::mvrnorm(5000, bhat, V)
+    X        <- model.matrix(as.formula(paste0("~ ", climate_var,
+                                               " * country_label + sex + age + educ_level + town_size")),
+                             data = newdata)
+    X        <- X[, names(bhat), drop = FALSE]
+    prob_sim <- plogis(X %*% t(beta_sim))
+    me_sim   <- prob_sim[newdata$scenario == "1sd", ] - prob_sim[newdata$scenario == "0sd", ]
+    
+    data.frame(country_label = ctry, sex = c("Male","Female"),
+               estimate  = rowMeans(me_sim),
+               conf.low  = apply(me_sim, 1, quantile, 0.05),
+               conf.high = apply(me_sim, 1, quantile, 0.95))
+  })
+  bind_rows(results)
+}
+
+plot_coefficient_plot <- function(me_obj, hetero_var, y_label,
+                                  country_label_var = "country_label",
+                                  x_label = NULL, female_value = "Female",
+                                  y_limits = c(-0.08, 0.08)) {
+  if (is.null(x_label)) x_label <- hetero_var
+  female_df <- me_obj |> dplyr::filter(sex == female_value)
+  me_obj[[hetero_var]]    <- as.factor(me_obj[[hetero_var]])
+  female_df[[hetero_var]] <- as.factor(female_df[[hetero_var]])
+  
+  me_obj <- me_obj |>
+    mutate(significant = ifelse(conf.low > 0 | conf.high < 0, "Significant", "Not significant"))
+  
+  ggplot(me_obj, aes(x = .data[[hetero_var]], y = estimate,
+                     color = factor(sex), group = factor(sex))) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+    geom_point(size = 3, position = position_dodge(width = 0.6)) +
+    geom_errorbar(aes(ymin = conf.low, ymax = conf.high), width = 0.2, linewidth = 1,
+                  position = position_dodge(width = 0.6)) +
+    geom_point(aes(shape = significant), size = 5,
+               position = position_dodge(width = 0.6)) +
+    scale_shape_manual(name = "", values = c("Significant" = 8, "Not significant" = 16)) +
+    geom_text(data = female_df,
+              aes(x = .data[[hetero_var]], y = conf.low, label = .data[[country_label_var]]),
+              color = "grey30", position = position_nudge(y = -0.003),
+              hjust = 0.5, vjust = 1, size = 3, show.legend = FALSE) +
+    scale_y_continuous(limits = y_limits) +
+    coord_cartesian(clip = "off") +
+    labs(x = x_label, y = y_label, color = "Sex") +
+    scale_color_manual(
+      values = c("Female" = "#BC1119",   # dark red for females
+                 "Male"   = "#2C4F7A")   # navy for males
+    ) +
+    theme_minimal(base_size = 15) +
+    theme(
+      panel.grid      = element_blank(),
+      axis.line       = element_line(color = "grey"),
+      legend.position = "bottom",
+      axis.text.x     = element_blank(),
+      axis.ticks.x    = element_blank(),
+      plot.margin     = margin(5.5, 10, 20, 5.5)
+    )
+}
+
+res_country_mig <- run_heterogeneity_country(dataset_edited, outcome_var = "mig_intent") |>
+  mutate(country_label = reorder(country_label, estimate))
+res_country_crime <- run_heterogeneity_country(dataset_edited, outcome_var = "vic_crime_2") |>
+  mutate(country_label = reorder(country_label, estimate))
+
+check_significance <- function(me_obj) {
+  me_obj |>
+    mutate(
+      significant = ifelse(conf.low > 0 | conf.high < 0, "Yes", "No"),
+      across(where(is.numeric), \(x) round(x, 4))
+    )
+}
+
+check_significance(res_country_mig)
+check_significance(res_country_crime)
+
+country_1 <- plot_coefficient_plot(
+  res_country_mig, "country_label",
+  y_label = "Marginal effect of +1 SD Drought Intensity\non Migration Aspirations",
+  x_label = "",
+  y_limits = c(-0.05, 0.08)  
+)  
+
+country_2 <- plot_coefficient_plot(
+  res_country_crime, "country_label",
+  y_label = "Marginal effect of +1 SD Drought Intensity\non Crime Exposure",
+  x_label = "",
+  y_limits = c(-0.05, 0.08)  
+)  
+
+# Country-level: effect of crime victimization on migration aspirations
+res_country_crime_on_mig <- run_heterogeneity_country(
+  dataset_edited,
+  climate_var = "vic_crime_2",
+  outcome_var = "mig_intent"
+) |> mutate(country_label = reorder(country_label, estimate))
+
+check_significance(res_country_crime_on_mig)
+
+country_3 <- plot_coefficient_plot(
+  res_country_crime_on_mig, "country_label",
+  y_label = "Marginal effect of Crime Exposure\non Migration Aspirations",
+  x_label = "",
+  y_limits = c(0, 0.16)   # widened to fit this effect size — was defaulting to c(-0.08, 0.08)
+) 
+
+# Plot. Figure 3. Heterogeneity across countries
+combine_country <- (country_1 / country_2 / country_3) +
+  plot_annotation(
+    theme = theme(plot.title = element_text(face = "bold", size = 13))
+  ) +
+  plot_layout(guides = "collect") & theme(legend.position = "bottom")
+
+combine_country
+
+# Checking statistical significance per country and sex
+res_country_mig |>
+  mutate(
+    significant = ifelse(conf.low > 0 | conf.high < 0, "Yes", "No"),
+    across(where(is.numeric), \(x) round(x, 4))
+  ) |>
+  arrange(desc(estimate))
+
+res_country_crime |>
+  mutate(
+    significant = ifelse(conf.low > 0 | conf.high < 0, "Yes", "No"),
+    across(where(is.numeric), \(x) round(x, 4))
+  ) |>
+  arrange(desc(estimate))
+
+# --------------------------- CONTEXT variables ---------------------
+# 1. CRIME CONTEXT — continuous share of victims
+dataset_edited <- dataset_edited |>
+  dplyr::select(-any_of(c("share_victims", "crime_share_cat")))
+
+crime_context <- dataset_edited |>
+  group_by(geolevel1) |>
+  summarise(
+    share_victims        = mean(vic_crime_2 == 1, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Check distribution 
+summary(crime_context$share_victims)
+hist(crime_context$share_victims)
+
+# 2. EDUCATION CONTEXT — share with low and high education
+dataset_edited <- dataset_edited |>
+  dplyr::select(-any_of(c("avg_educ", "educ_context_cat", 
+                          "share_low_educ", "share_high_educ", "low_educ_cat", "high_educ_cat")))
+
+educ_context <- dataset_edited |>
+  group_by(geolevel1) |>
+  summarise(
+    share_low_educ  = mean(educ_level %in% c("No Studies", "Primary"), na.rm = TRUE),
+    share_high_educ = mean(educ_level %in% c("Lower Secondary", "Upper Secondary", "Tertiary"), na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Check distributions
+summary(educ_context$share_low_educ)
+summary(educ_context$share_high_educ)
+hist(educ_context$share_low_educ)
+hist(educ_context$share_high_educ)
+
+# 3. INCOME CONTEXT — share with sufficient and insufficient income
+dataset_edited <- dataset_edited |>
+  dplyr::select(-any_of(c("share_sufficient", "share_insufficient",
+                          "income_sufficient_cat", "income_insufficient_cat")))
+
+income_context <- dataset_edited |>
+  group_by(geolevel1) |>
+  summarise(
+    share_sufficient   = mean(income_sufficient[income_sufficient %in% 1:4] %in% 1:2, na.rm = TRUE),
+    share_insufficient = mean(income_sufficient[income_sufficient %in% 1:4] %in% 3:4, na.rm = TRUE),
+    .groups = "drop"
+  )
+summary(income_context$share_insufficient)
+summary(income_context$share_sufficient)
+hist(income_context$share_insufficient)
+hist(income_context$share_sufficient)
+
+# Joining contextual variables to the dataset
+dataset_edited <- dataset_edited |>
+  left_join(income_context, by = "geolevel1") |>
+  left_join(crime_context, by = "geolevel1") |>
+  left_join(educ_context, by = "geolevel1")
+
+# --------------------------- Heterogeineity based con context variables ------------------
+run_heterogeneity_continuous_pooled <- function(data,
+                                                      climate_var = "drought_spei12",
+                                                      outcome_var = "mig_intent",
+                                                      n_points = 200) {
+  mandatory_vars <- c(outcome_var, climate_var, "share_insufficient", "share_high_educ",
+                      "sex", "age", "educ_level", "town_size", "geolevel1", "year")
+  data_sub <- data |> dplyr::filter(dplyr::if_all(all_of(mandatory_vars), ~ !is.na(.)))
+  data_sub$sex        <- factor(data_sub$sex, levels = c(0, 1), labels = c("Male", "Female"))
+  data_sub$educ_level <- factor(data_sub$educ_level)
+  data_sub$town_size  <- factor(data_sub$town_size)
+  
+  # Both interactions included simultaneously
+  fml <- as.formula(paste0(
+    outcome_var, " ~ ", climate_var, " * share_insufficient + ",
+    climate_var, " * share_high_educ + sex + age + educ_level + town_size",
+    " | country_label + year"
+  ))
+  
+  m <- feglm(fml, data = data_sub, family = binomial("logit"),
+             cluster = "country_label", se = "cluster")
+  
+  # ── Marginal effect of drought across share_insufficient ──────────────────
+  # Hold share_high_educ at its mean while varying share_insufficient
+  rng_insuff <- quantile(data_sub$share_insufficient, probs = c(0.05, 0.95), na.rm = TRUE)
+  eval_insuff <- seq(rng_insuff[1], rng_insuff[2], length.out = n_points)
+  
+  grid_insuff <- data.frame(
+    share_insufficient = c(eval_insuff, eval_insuff),
+    share_high_educ    = mean(data_sub$share_high_educ, na.rm = TRUE),
+    sex                = factor("Female", levels = levels(data_sub$sex)),
+    age                = mean(data_sub$age, na.rm = TRUE),
+    educ_level         = factor(levels(data_sub$educ_level)[1], levels = levels(data_sub$educ_level)),
+    town_size          = factor(levels(data_sub$town_size)[1],  levels = levels(data_sub$town_size)),
+    scenario           = rep(c("0sd", "1sd"), each = n_points)
+  )
+  grid_insuff[[climate_var]] <- ifelse(grid_insuff$scenario == "1sd", 1, 0)
+  
+  # ── Marginal effect of drought across share_high_educ ─────────────────────
+  # Hold share_insufficient at its mean while varying share_high_educ
+  rng_educ <- quantile(data_sub$share_high_educ, probs = c(0.05, 0.95), na.rm = TRUE)
+  eval_educ <- seq(rng_educ[1], rng_educ[2], length.out = n_points)
+  
+  grid_educ <- data.frame(
+    share_high_educ    = c(eval_educ, eval_educ),
+    share_insufficient = mean(data_sub$share_insufficient, na.rm = TRUE),
+    sex                = factor("Female", levels = levels(data_sub$sex)),
+    age                = mean(data_sub$age, na.rm = TRUE),
+    educ_level         = factor(levels(data_sub$educ_level)[1], levels = levels(data_sub$educ_level)),
+    town_size          = factor(levels(data_sub$town_size)[1],  levels = levels(data_sub$town_size)),
+    scenario           = rep(c("0sd", "1sd"), each = n_points)
+  )
+  grid_educ[[climate_var]] <- ifelse(grid_educ$scenario == "1sd", 1, 0)
+  
+  # ── Simulation ────────────────────────────────────────────────────────────
+  bhat <- coef(m); V <- vcov(m)
+  set.seed(123)
+  beta_sim <- MASS::mvrnorm(5000, bhat, V)
+  
+  compute_me <- function(grid, eval_points, vary_var) {
+    fml_mm <- as.formula(paste0("~ ", climate_var,
+                                " * share_insufficient + ",
+                                climate_var,
+                                " * share_high_educ + sex + age + educ_level + town_size"))
+    X <- model.matrix(fml_mm, data = grid)
+    common_cols <- intersect(colnames(X), names(bhat))
+    X <- X[, common_cols, drop = FALSE]
+    bs <- beta_sim[, common_cols, drop = FALSE]
+    prob_sim <- plogis(X %*% t(bs))
+    me_sim <- prob_sim[grid$scenario == "1sd", ] - prob_sim[grid$scenario == "0sd", ]
+    data.frame(
+      var       = vary_var,
+      x         = eval_points,
+      estimate  = rowMeans(me_sim),
+      conf.low  = apply(me_sim, 1, quantile, 0.05),
+      conf.high = apply(me_sim, 1, quantile, 0.95)
+    )
+  }
+  
+  me_insuff <- compute_me(grid_insuff, eval_insuff, "share_insufficient")
+  me_educ   <- compute_me(grid_educ,   eval_educ,   "share_high_educ")
+  
+  return(list(
+    model          = m,
+    me_insufficient = me_insuff,
+    me_high_educ   = me_educ,
+    data_used      = data_sub
+  ))
+}
+
+# ── Run joint models ──────────────────────────────────────────────────────────
+res_mig   <- run_heterogeneity_continuous_pooled(
+  dataset_edited, outcome_var = "mig_intent")
+res_crime <- run_heterogeneity_continuous_pooled(
+  dataset_edited, outcome_var = "vic_crime_2")
+
+# ── Check significance ────────────────────────────────────────────────────────
+check_significance(res_mig$me_insufficient)
+check_significance(res_mig$me_high_educ)
+check_significance(res_crime$me_insufficient)
+check_significance(res_crime$me_high_educ)
+
+# ── Plot — reuse plot_slope_continuous, just rename the x column ──────────────
+plot_slope_continuous <- function(me_obj, hetero_var, x_label = NULL,
+                                  x_min = NULL, x_max = NULL,
+                                  outcome_label = "Migration Aspirations",
+                                  y_limits = c(-0.03, 0.03)) {
+  if (is.null(x_label)) x_label <- hetero_var
+  if (is.null(x_min)) x_min <- min(me_obj[[hetero_var]])
+  if (is.null(x_max)) x_max <- max(me_obj[[hetero_var]])
+  
+  ggplot(me_obj, aes(x = .data[[hetero_var]], y = estimate)) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+    geom_ribbon(aes(ymin = conf.low, ymax = conf.high), alpha = 0.25, fill = "steelblue") +
+    geom_line(linewidth = 1.3, color = "#2C4F7A") +   # smooth slope, no geom_point
+    scale_x_continuous(labels = scales::percent_format(accuracy = 1),
+                       limits = c(x_min, x_max), expand = c(0.02, 0)) +
+    scale_y_continuous(limits = y_limits) +
+    labs(x = x_label,
+         y = paste0("Drought Intensity\non ", outcome_label)) +
+    theme_minimal(base_size = 15) +
+    theme(panel.grid = element_blank(), axis.line = element_line(color = "grey"),
+          legend.position = "bottom")
+}
+
+
+plot_joint <- function(me_obj, vary_var, x_label, x_min, x_max,
+                       outcome_label, y_limits = c(-0.03, 0.05)) {
+  me_renamed <- me_obj |> dplyr::rename(!!vary_var := x)
+  plot_slope_continuous(me_renamed, vary_var, x_label = x_label,
+                        x_min = x_min, x_max = x_max,
+                        outcome_label = outcome_label, y_limits = y_limits)
+}
+
+# Migration outcome
+income_mig <- plot_joint(res_mig$me_insufficient, "share_insufficient",
+                         x_label = "Insufficient Income",
+                         x_min = 0.35, x_max = 0.7, y_limits = c(-0.02, 0.04),   
+                         outcome_label = "Migration Aspirations")
+
+educ_mig <- plot_joint(res_mig$me_high_educ, "share_high_educ",
+                       x_label = "Secondary or Tertiary Education",
+                       x_min = 0.20, x_max = 0.80, y_limits = c(-0.025, 0.04), 
+                       outcome_label = "Migration Aspirations")
+
+# Crime outcome
+income_crime <- plot_joint(res_crime$me_insufficient, "share_insufficient",
+                           x_label = "Insufficient Income",
+                           x_min = 0.35, x_max = 0.7, y_limits = c(-0.02, 0.03), 
+                           outcome_label = "Crime Exposure")
+
+educ_crime <- plot_joint(res_crime$me_high_educ, "share_high_educ",
+                         x_label = "Secondary or Tertiary Education",
+                         x_min = 0.20, x_max = 0.80, y_limits = c(-0.025, 0.02), 
+                         outcome_label = "Crime Exposure")
+
+
+# correlation between the moderators (one row per geolevel)
+dataset_edited |>
+  distinct(geolevel1, share_insufficient, share_high_educ) |>
+  summarise(r = cor(share_insufficient, share_high_educ, use = "complete.obs"))
+
+# model coefficients and joint test of the interaction terms
+etable(res_mig$model, res_crime$model,
+       headers = c("Migration", "Crime"))
+fixest::wald(res_mig$model, "drought_spei12:share")
+fixest::wald(res_crime$model, "drought_spei12:share")
+
+# ── Joint model: crime victimisation → migration, moderated by BOTH contexts ──
+res_crimemig <- run_heterogeneity_continuous_pooled(
+  dataset_edited,
+  climate_var = "vic_crime_2",
+  outcome_var = "mig_intent"
+)
+
+# Check significance
+check_significance(res_crimemig$me_insufficient)
+check_significance(res_crimemig$me_high_educ)
+
+# Coefficients and joint Wald test of the two interactions
+etable(res_crimemig$model, headers = "Crime -> Migration")
+fixest::wald(res_crimemig$model, "vic_crime_2:share")
+
+# ── Plots ─────────────────────────────────────────────────────────────────────
+y_lab <- "Crime Exposure\non Migration Aspirations"
+
+income_violence <- plot_joint(
+  res_crimemig$me_insufficient, "share_insufficient",
+  x_label = "Insufficient Income",
+  x_min = 0.35, x_max = 0.65,
+  outcome_label = "Migration Aspirations",
+  y_limits = c(0, 0.20)          # adjust after checking your estimates
+) + labs(y = y_lab)
+
+educ_violence <- plot_joint(
+  res_crimemig$me_high_educ, "share_high_educ",
+  x_label = "Secondary or Tertiary Education",
+  x_min = 0.20, x_max = 0.80,
+  outcome_label = "Migration Aspirations",
+  y_limits = c(0, 0.20)
+) + labs(y = y_lab)
+
+
+# Fig. 4. Local context shapes migration aspirations and crime exposure
+library(patchwork)
+Fig_4 <- plot((income_mig | educ_mig) /
+                (income_crime | educ_crime) /
+                (income_violence | educ_violence))
+
+#---------------------------- Heterogeineity based con context variables, differentiated by sex -------------------
+run_sexsplit <- function(data,
+                               climate_var = "drought_spei12",
+                               outcome_var = "mig_intent",
+                               n_points = 200,
+                               ci_level = 0.90) {
+  lower_p <- (1 - ci_level) / 2
+  upper_p <- 1 - lower_p
+  
+  vars <- c(outcome_var, climate_var, "share_insufficient", "share_high_educ",
+            "sex", "geolevel1", "year")
+  d <- data |> dplyr::filter(dplyr::if_all(all_of(vars), ~ !is.na(.)))
+  d$sex <- factor(d$sex, levels = c(0, 1), labels = c("Male", "Female"))
+  
+  rhs <- paste0(climate_var, " * share_insufficient * sex + ",
+                climate_var, " * share_high_educ * sex")
+  m <- feglm(as.formula(paste0(outcome_var, " ~ ", rhs, " | country_label + year")),
+             data = d, family = binomial("logit"),
+             cluster = "country_label", se = "cluster")
+  
+  bhat <- coef(m); V <- vcov(m)
+  set.seed(123)
+  beta_sim <- MASS::mvrnorm(5000, bhat, V)
+  
+  mean_ins <- mean(d$share_insufficient); mean_edu <- mean(d$share_high_educ)
+  
+  compute_me <- function(vary, other_mean, other) {
+    rng <- quantile(d[[vary]], c(0.05, 0.95))
+    x <- seq(rng[1], rng[2], length.out = n_points)
+    g <- expand.grid(sex = levels(d$sex), x = x)
+    g[[vary]]  <- g$x
+    g[[other]] <- other_mean
+    g0 <- g; g1 <- g
+    g0[[climate_var]] <- 0; g1[[climate_var]] <- 1
+    mm <- as.formula(paste0("~ ", rhs))
+    X0 <- model.matrix(mm, g0); X1 <- model.matrix(mm, g1)
+    cc <- intersect(colnames(X0), names(bhat))
+    bs <- beta_sim[, cc, drop = FALSE]
+    me_sim <- plogis(X1[, cc, drop = FALSE] %*% t(bs)) -
+      plogis(X0[, cc, drop = FALSE] %*% t(bs))
+    data.frame(sex = g$sex, x = g$x,
+               estimate  = rowMeans(me_sim),
+               conf.low  = apply(me_sim, 1, quantile, lower_p),
+               conf.high = apply(me_sim, 1, quantile, upper_p))
+  }
+  
+  # formal test: do men and women differ in the effect of the treatment?
+  sex_terms <- grep("sexFemale", names(coef(m)), value = TRUE)
+  sex_terms <- sex_terms[grepl(climate_var, sex_terms)]
+  sex_test  <- fixest::wald(m, keep = paste0("^(", paste(sex_terms, collapse = "|"), ")$"))
+  
+  list(model = m,
+       me_insufficient = compute_me("share_insufficient", mean_edu, "share_high_educ"),
+       me_high_educ    = compute_me("share_high_educ", mean_ins, "share_insufficient"),
+       sex_test = sex_test, data_used = d)
+}
+
+# ── Run the three pathways ─────────────────────────────────────────────────────
+res_sx_mig      <- run_sexsplit(dataset_edited, "drought_spei12", "mig_intent")
+res_sx_crime    <- run_sexsplit(dataset_edited, "drought_spei12", "vic_crime_2")
+res_sx_crimemig <- run_sexsplit(dataset_edited, "vic_crime_2",    "mig_intent")
+
+# ── Does significance hold for men AND women? ──────────────────────────────────
+sig_by_sex <- function(res, label) {
+  bind_rows(
+    res$me_insufficient |> mutate(moderator = "Insufficient income"),
+    res$me_high_educ    |> mutate(moderator = "High education")
+  ) |>
+    group_by(moderator, sex) |>
+    summarise(
+      pathway         = label,
+      est_at_low_end  = round(first(estimate), 4),
+      est_at_high_end = round(last(estimate), 4),
+      pct_range_sig   = round(100 * mean(conf.low > 0 | conf.high < 0), 1),
+      .groups = "drop")
+}
+
+bind_rows(sig_by_sex(res_sx_mig, "Drought -> Migration"),
+          sig_by_sex(res_sx_crime, "Drought -> Crime"),
+          sig_by_sex(res_sx_crimemig, "Crime -> Migration"))
+
+# ── Formal tests ───────────────────────────────────────────────────────────────
+res_sx_mig$sex_test
+res_sx_crime$sex_test
+res_sx_crimemig$sex_test
+etable(res_sx_mig$model, res_sx_crime$model, res_sx_crimemig$model,
+       headers = c("Drought-Mig", "Drought-Crime", "Crime-Mig"))
+
+
+# ── Supplementary Table S27 ───────────────────────────────────────────────────────────────
+res_sx_mig      <- run_sexsplit(dataset_edited, "drought_spei12", "mig_intent",  ci_level = 0.90)
+res_sx_crime    <- run_sexsplit(dataset_edited, "drought_spei12", "vic_crime_2", ci_level = 0.90)
+res_sx_crimemig <- run_sexsplit(dataset_edited, "vic_crime_2",    "mig_intent",  ci_level = 0.90)
+
+sex_table <- function(res, moderator, xvar, pathway) {
+  me <- if (moderator == "insufficient") res$me_insufficient else res$me_high_educ
+  geo_vals <- res$data_used |> dplyr::distinct(geolevel1, .data[[xvar]]) |> dplyr::pull(.data[[xvar]])
+  targets  <- quantile(geo_vals, seq(0.1, 0.9, 0.1), na.rm = TRUE)
+  
+  dplyr::bind_rows(lapply(targets, function(t) {
+    me |> dplyr::group_by(sex) |> dplyr::slice(which.min(abs(x - t))) |> dplyr::ungroup()
+  })) |>
+    dplyr::mutate(
+      Pathway  = pathway,
+      Moderator = moderator,
+      Share    = paste0(round(x * 100, 1), "%"),
+      Estimate = round(estimate, 4),
+      CI90     = paste0("[", round(conf.low, 4), ", ", round(conf.high, 4), "]"),
+      Sig      = ifelse(conf.low > 0 | conf.high < 0, "*", "")
+    ) |>
+    dplyr::select(Pathway, Moderator, Sex = sex, Share, Estimate, CI90, Sig)
+}
+
+tabs <- dplyr::bind_rows(
+  sex_table(res_sx_mig,      "insufficient", "share_insufficient", "Drought -> Migration"),
+  sex_table(res_sx_mig,      "high_educ",    "share_high_educ",    "Drought -> Migration"),
+  sex_table(res_sx_crime,    "insufficient", "share_insufficient", "Drought -> Crime"),
+  sex_table(res_sx_crime,    "high_educ",    "share_high_educ",    "Drought -> Crime"),
+  sex_table(res_sx_crimemig, "insufficient", "share_insufficient", "Crime -> Migration"),
+  sex_table(res_sx_crimemig, "high_educ",    "share_high_educ",    "Crime -> Migration")
+)
+
+print(tabs, n = Inf)
