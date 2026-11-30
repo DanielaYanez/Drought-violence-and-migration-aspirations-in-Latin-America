@@ -28,7 +28,7 @@ Variables required:
 - mig_intent ("Have you and your family ever considered going to live abroad?": yes = 1, no = 0)
 - educ_level ("Respondent's level of education")
 - comp_vic_crime ("Have you or your family been a victim of a crime?": Yes, the interviewee or a famliy member has been a victim of a crime = 1, No, neither the interviewee or a famliy member has been a victim of a crime = 0)
-- geolevel1 (firs administrative unit below national level, usually province or region)
+- geolevel1 (first administrative unit below national level, usually province or region)
 - drought measures (spei12, spei24, spei36)
 - number of months with SPEI-12/SPEI-24/SPEI36 equal or below -1.5 to measure 'months of severe drought in the last 12 months'
 
