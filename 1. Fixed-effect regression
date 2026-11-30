@@ -94,6 +94,12 @@ vars_selected <- c("mig_intent", "drought_spei12", "vic_crime_2", "sex", "age",
 dataset_edited <- dataset_edited %>%
   tidyr::drop_na(dplyr::all_of(vars_selected))
 
+# Income and Job Concern are binary [1= income insufficiency, job concern // 0 = sufficient income, no job concern]
+dataset_edited <- dataset_edited %>%
+  mutate(
+    index1 = income_2 + job_concern  # gives 0, 1, or 2 [1 would be the most negative situation, while 0 the most positive]
+  )
+
 # Subsamples
 women <- dataset_edited %>%
   filter(sex == 1)
