@@ -54,15 +54,9 @@ dataset_edited <- dataset %>%
       TRUE ~ NA_real_                  # others (e.g. “don’t know”, “not applicable”) → NA
     ),
     
-    # educ_level: convert, recode all negative labels to NA, set reference
-    educ_level = as_factor(educ_level),
-    educ_level = case_when(
-      educ_level %in% c("Other", "Not asked", "Not applicable",
-                        "No answer", "Don't know") ~ NA_character_,
-      TRUE ~ as.character(educ_level)
-    ),
-    educ_level = factor(educ_level,
-                        levels = c("No Studies", "Primary", "Lower Secondary",
+     # educ_level: values 1-5 get labels; negative codes become NA; reference = No Studies
+    educ_level = factor(as.numeric(educ_level), levels = 1:5,
+                        labels = c("No Studies", "Primary", "Lower Secondary",
                                    "Upper Secondary", "Tertiary")),
     
     # town_size: recode -4 to NA, set reference
